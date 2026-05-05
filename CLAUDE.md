@@ -35,6 +35,16 @@ migration sans douleur : ce qui fonctionne sur CORP fonctionne sur Legacy.
 - #17 Validate Before Automate : tester manuellement avant d'écrire le script
 - #18 Debt Visibility : chaque workaround CB/GPO → OBS-NNN dans SECURITY_OBSERVATIONS.md
 
-## Fin de session (léger — pas de session YAML)
-1. git add -A && git commit -m "dispatch: <description courte>"
-2. git push
+## Fin de session (obligatoire)
+1. Mettre à jour `JOURNAL.md` :
+   - Résultats concrets de la session (VMs, scripts, décisions)
+   - Prochaine étape claire
+2. Exécuter `bash deploy.sh` depuis `~/dispatch/` :
+   ```bash
+   cd ~/dispatch && bash deploy.sh -m "dispatch: <description courte>"
+   ```
+   Le script gère stage → commit → rebase → push en un seul appel.
+3. Confirmer à Andrei :
+   - Hash du commit
+   - `git push OK`
+   - Résumé RTK : `rtk gain` (économies tokens de la session)
