@@ -1,0 +1,33 @@
+VMID=103
+ISO="Windows11-23h2-2024-12-file1.iso"   # adapter au nom exact de ton ISO
+
+qm create "$VMID" \
+  --name "dispatch-win11" \
+  --memory 8192 --cores 4 --cpu host \
+  --numa 1 --balloon 0 --tablet 0 --onboot 0 \
+  --scsihw virtio-scsi-pci \
+  --scsi0 local-lvm:60 \
+  --net0 virtio,bridge=vmbr0,firewall=0 \
+  --boot order=ide2;scsi0 \
+  --bios ovmf \
+  --efidisk0 local-lvm:1,format=raw,efitype=4m,pre-enrolled-keys=0 \
+  --ide2 pve-templates:iso/$ISO,media=cdrom \
+  --ostype win11 \
+  --description "Dispatch Win11 Target | Phase 0 | Legacy ds.nrc.ca"
+
+qm config 103
+
+
+[netpulser@netpulse-vm:~/dispatch]$ ls -ls
+total 40
+ 0 -rw-r--r-- 1 netpulser users     0 May  5 18:00 catalog.json
+ 4 -rw-r--r-- 1 netpulser users  1940 May  5 15:33 CLAUDE.md
+ 8 -rwxr-xr-x 1 netpulser users  4808 May  5 18:03 deploy.sh
+ 0 -rw-r--r-- 1 netpulser users     0 May  5 18:00 diag.txt
+ 0 -rw-r--r-- 1 netpulser users     0 May  5 18:00 launch.bat
+ 4 drwxr-xr-x 2 netpulser users  4096 May  5 18:00 packages
+20 -rw-r--r-- 1 netpulser users 18472 May  5 18:00 README.md
+ 4 drwxr-xr-x 2 netpulser users  4096 May  5 18:00 reports
+ 0 -rw-r--r-- 1 netpulser users     0 May  5 18:00 SECURITY_OBSERVATIONS.md
+ 0 -rw-r--r-- 1 netpulser users     0 May  5 18:00 server.txt
+ 0 -rw-r--r-- 1 netpulser users     0 May  5 18:00 update.txt

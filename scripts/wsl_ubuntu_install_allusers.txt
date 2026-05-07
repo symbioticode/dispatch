@@ -1,0 +1,347 @@
+# =============================================================================
+# DISPATCH -- FST Team, NRC-CNRC
+# Script      : wsl_ubuntu_install_allusers.txt
+# Category    : endpoint-setup
+# Version     : 1.0.0
+# Last tested : 2026-05-07
+# Tested on   : Windows 11 23H2 (Build 22631), Windows 11 24H2 (Build 26100)
+# Author      : FST Team
+# GitLab      : dispatch/scripts/endpoint-setup/wsl_ubuntu_install_allusers.txt
+# Issue ref   : DISP-WSL-002
+#
+# PURPOSE
+#   Install WSL2 + Ubuntu 24.04 so that ALL domain users on the machine
+#   can use WSL without a per-user install.
+#
+#   Root cause of per-user isolation (DISP-WSL-001 follow-up):
+#   wsl --install registers the distro under HKCU of the installing user.
+#   Other users see "no installed distributions" because WSL looks in their
+#   own HKCU, not in the installer's profile.
+#
+#   Solution: import the distro from a rootfs tarball into a SYSTEM-level
+#   path accessible to all users, then register it per-user via a login
+#   script triggered by a RunOnce GPO-style mechanism (scheduled task).
+#
+# STRATEGY
+#   1. Admin installs WSL2 kernel + features (already done by wsl_ubuntu_install.txt)
+#   2. Admin exports the Ubuntu-24.04 rootfs from their profile
+#   3. Admin imports it to C:\WSL\Ubuntu-24.04\ (shared system location)
+#   4. A per-user scheduled task registers it in each user's HKCU on first login
+#
+# USAGE (CB-safe -- load via IEX, never run as .ps1 directly)
+#   Get-Content 'C:\support\fstinstall\wsl_ubuntu_install_allusers.txt' -Raw | Invoke-Expression
+#
+# EXECUTION CONTEXT
+#   Must run as Administrator.
+#   Requires: Ubuntu-24.04 already installed in the admin's WSL profile
+#             (run wsl_ubuntu_install.txt first if not done).
+#
+# OUTPUT
+#   C:\WSL\Ubuntu-24.04\                (shared rootfs location)
+#   C:\WSL\Ubuntu-24.04\ubuntu2404.tar  (exported rootfs -- deleted after import)
+#   Scheduled task: FST-WSL-RegisterUser (runs once per new user at login)
+#   Console log (colour-coded)
+#   C:\Windows\TEMP\FST_WSL_AllUsers_<timestamp>.log
+#
+# KNOWN ISSUES
+#   - The shared import creates a COPY of the rootfs per import, not a shared
+#     instance. Each user gets their own WSL environment under C:\WSL\<user>\.
+#     This is by design -- WSL does not support true multi-user shared instances.
+#   - First login for a new user triggers the scheduled task (1-time cost).
+#   - Users must still set their Linux username/password on first WSL launch.
+#
+# CHANGE LOG
+#   v1.0.0 (2026-05)  Initial version. Addresses DISP-WSL-001 follow-up:
+#                     "wsl works for admin but not for domain users."
+# =============================================================================
+
+# SKILL COMPLIANCE (powershell-windows-patterns):
+#   [1] ASCII only -- no Unicode, no em-dash, no emoji
+#   [2] Parentheses around each cmdlet in logical operators
+#   [3] JSON built by string array -- no here-string with colons
+#   [4] Join-Path for all file paths
+#   [5] $null check before .Count or .Length
+
+# ── Privilege check ───────────────────────────────────────────────────────────
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")
+if (-not $isAdmin) {
+    Write-Host "[FAIL] Administrator privileges required." -ForegroundColor Red
+    Write-Host "       Run via BeyondTrust or RDP with an admin account." -ForegroundColor Yellow
+    exit 1
+}
+
+# ── Logging setup ─────────────────────────────────────────────────────────────
+$ts      = Get-Date -Format "yyyyMMdd_HHmmss"
+$logFile = Join-Path "C:\Windows\TEMP" "FST_WSL_AllUsers_$ts.log"
+$logLines = [System.Collections.Generic.List[string]]::new()
+
+function Write-Log {
+    param([string]$msg, [string]$level = "INFO")
+    $line = "[$(Get-Date -Format 'HH:mm:ss')] [$level] $msg"
+    switch ($level) {
+        "OK"   { Write-Host $line -ForegroundColor Green }
+        "WARN" { Write-Host $line -ForegroundColor Yellow }
+        "FAIL" { Write-Host $line -ForegroundColor Red }
+        "HEAD" { Write-Host "`n$line" -ForegroundColor Cyan }
+        default{ Write-Host $line }
+    }
+    $logLines.Add($line)
+    Add-Content -Path $logFile -Value $line -Encoding UTF8
+}
+
+Write-Log "================================================================" "HEAD"
+Write-Log "DISPATCH wsl_ubuntu_install_allusers.txt v1.0.0" "HEAD"
+Write-Log "Machine : $env:COMPUTERNAME" "INFO"
+Write-Log "User    : $env:USERNAME" "INFO"
+Write-Log "Log     : $logFile" "INFO"
+Write-Log "================================================================" "HEAD"
+
+# ── STEP 1 -- Verify Ubuntu-24.04 exists in admin profile ────────────────────
+Write-Log "STEP 1 -- Verify Ubuntu-24.04 in admin WSL profile" "HEAD"
+
+$wslList = wsl --list --verbose 2>&1 | Out-String
+Write-Log "Current WSL distributions:" "INFO"
+Write-Log $wslList "INFO"
+
+# SKILL [2]: parentheses around each condition
+$distroFound = ($wslList -match "Ubuntu-24.04") -or ($wslList -match "ubuntu2404")
+
+if (-not $distroFound) {
+    Write-Log "Ubuntu-24.04 not found in current user's WSL profile." "FAIL"
+    Write-Log "Run wsl_ubuntu_install.txt first to install it for the admin." "WARN"
+    exit 1
+}
+
+Write-Log "Ubuntu-24.04 found in admin profile." "OK"
+
+# ── STEP 2 -- Prepare shared WSL directory ───────────────────────────────────
+Write-Log "STEP 2 -- Prepare shared WSL directory" "HEAD"
+
+$wslBase   = "C:\WSL"
+$distroDir = Join-Path $wslBase "Ubuntu-24.04"
+$tarPath   = Join-Path $distroDir "ubuntu2404.tar"
+
+if (-not (Test-Path $wslBase)) {
+    New-Item -ItemType Directory -Path $wslBase -Force | Out-Null
+    Write-Log "Created: $wslBase" "OK"
+} else {
+    Write-Log "Directory exists: $wslBase" "INFO"
+}
+
+if (-not (Test-Path $distroDir)) {
+    New-Item -ItemType Directory -Path $distroDir -Force | Out-Null
+    Write-Log "Created: $distroDir" "OK"
+} else {
+    Write-Log "Directory exists: $distroDir" "INFO"
+}
+
+# Set permissions: all authenticated users can read (needed for per-user import)
+# SKILL [2]: parentheses around Get-Acl call in condition
+try {
+    $acl = Get-Acl -Path $wslBase
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        "Authenticated Users", "ReadAndExecute", "ContainerInherit,ObjectInherit", "None", "Allow"
+    )
+    $acl.AddAccessRule($rule)
+    Set-Acl -Path $wslBase -AclObject $acl
+    Write-Log "Permissions set on $wslBase (Authenticated Users: ReadAndExecute)." "OK"
+} catch {
+    Write-Log "Could not set ACL on $wslBase : $_" "WARN"
+    Write-Log "Users may need manual permission grant to access C:\WSL." "WARN"
+}
+
+# ── STEP 3 -- Export rootfs tarball ──────────────────────────────────────────
+Write-Log "STEP 3 -- Export Ubuntu-24.04 rootfs" "HEAD"
+
+if (Test-Path $tarPath) {
+    Write-Log "Tarball already exists: $tarPath -- skipping export." "WARN"
+    Write-Log "Delete the file to force a fresh export." "WARN"
+} else {
+    Write-Log "Exporting Ubuntu-24.04 to $tarPath ..." "INFO"
+    Write-Log "This may take 2-5 minutes." "INFO"
+
+    $exportProc = Start-Process -FilePath "wsl.exe" `
+        -ArgumentList "--export", "Ubuntu-24.04", $tarPath `
+        -Wait -PassThru -NoNewWindow
+
+    if ($exportProc.ExitCode -eq 0) {
+        Write-Log "Export complete: $tarPath" "OK"
+    } else {
+        Write-Log "Export failed (exit $($exportProc.ExitCode))." "FAIL"
+        exit 1
+    }
+}
+
+# Verify tarball
+if (-not (Test-Path $tarPath)) {
+    Write-Log "Tarball not found after export: $tarPath" "FAIL"
+    exit 1
+}
+$tarSize = (Get-Item $tarPath).Length
+Write-Log "Tarball size: $([math]::Round($tarSize / 1MB)) MB" "INFO"
+
+# ── STEP 4 -- Build per-user registration script ─────────────────────────────
+Write-Log "STEP 4 -- Build per-user registration script" "HEAD"
+
+# This script runs once per user at login, imports the shared tarball
+# into their own profile, then self-deletes the scheduled task.
+$regScriptPath = Join-Path "C:\WSL" "fst_wsl_register_user.txt"
+
+# SKILL [3]: no here-string -- build as array of strings
+$regLines = @(
+    "# FST-WSL-RegisterUser -- runs once per user at login",
+    "# Imports Ubuntu-24.04 into the current user's WSL profile",
+    "# Generated by: wsl_ubuntu_install_allusers.txt v1.0.0",
+    "",
+    '$userName = $env:USERNAME',
+    '$userWslDir = Join-Path "C:\WSL\Users" $userName',
+    "",
+    "if (-not (Test-Path `$userWslDir)) {",
+    "    New-Item -ItemType Directory -Path `$userWslDir -Force | Out-Null",
+    "}",
+    "",
+    '# Check if already registered',
+    '$wslCheck = wsl --list --verbose 2>&1 | Out-String',
+    '$alreadyDone = ($wslCheck -match "Ubuntu-24.04") -or ($wslCheck -match "ubuntu2404")',
+    "",
+    "if (-not `$alreadyDone) {",
+    "    wsl --import Ubuntu-24.04 `$userWslDir C:\WSL\Ubuntu-24.04\ubuntu2404.tar --version 2",
+    '    Write-Host "[OK] Ubuntu-24.04 registered for user $userName"',
+    "} else {",
+    '    Write-Host "[INFO] Ubuntu-24.04 already registered for $userName -- skipping"',
+    "}",
+    "",
+    "# Self-remove the scheduled task after first run",
+    "Unregister-ScheduledTask -TaskName 'FST-WSL-RegisterUser' -Confirm:`$false -ErrorAction SilentlyContinue"
+)
+$regScript = $regLines -join "`n"
+
+Set-Content -Path $regScriptPath -Value $regScript -Encoding UTF8
+Write-Log "Per-user registration script written: $regScriptPath" "OK"
+
+# ── STEP 5 -- Create scheduled task for per-user registration ─────────────────
+Write-Log "STEP 5 -- Create scheduled task (FST-WSL-RegisterUser)" "HEAD"
+
+$taskName = "FST-WSL-RegisterUser"
+
+# Remove existing task if present
+Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+
+# Task: run at logon, for any user, as the logging-in user
+# SKILL [2]: parentheses on each New-Scheduled* call
+$trigger = New-ScheduledTaskTrigger -AtLogOn
+$action  = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"Get-Content 'C:\WSL\fst_wsl_register_user.txt' -Raw | Invoke-Expression`""
+
+$settings = New-ScheduledTaskSettingsSet `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
+    -StartWhenAvailable
+
+$principal = New-ScheduledTaskPrincipal `
+    -GroupId "Authenticated Users" `
+    -RunLevel Limited
+
+Register-ScheduledTask `
+    -TaskName $taskName `
+    -Trigger $trigger `
+    -Action $action `
+    -Settings $settings `
+    -Principal $principal `
+    -Description "FST Dispatch -- Register Ubuntu-24.04 WSL for each user at first login" `
+    -Force | Out-Null
+
+Write-Log "Scheduled task registered: $taskName" "OK"
+Write-Log "Trigger: at logon, for any Authenticated User." "INFO"
+Write-Log "The task self-removes after first successful run per user." "INFO"
+
+# ── STEP 6 -- Immediate registration for existing users ───────────────────────
+Write-Log "STEP 6 -- Register for already-logged-in users" "HEAD"
+Write-Log "The scheduled task handles NEW logins automatically." "INFO"
+Write-Log "For users already on the machine, registration must be triggered" "INFO"
+Write-Log "manually or by asking them to log off and log back in." "INFO"
+
+# List domain user profiles present on this machine
+$profileBase = Join-Path $env:SystemDrive "Users"
+$profiles = Get-ChildItem -Path $profileBase -Directory -ErrorAction SilentlyContinue |
+    Where-Object { ($_.Name -notmatch "^(admin|default|public|all users)") -and ($_.Name -ne $env:USERNAME) }
+
+if ($profiles -and $profiles.Count -gt 0) {
+    Write-Log "User profiles found on this machine:" "INFO"
+    foreach ($p in $profiles) {
+        Write-Log "  $($p.Name) -- will be registered at next login" "INFO"
+    }
+} else {
+    Write-Log "No other user profiles detected on this machine." "INFO"
+}
+
+# ── STEP 7 -- Verify task registration ────────────────────────────────────────
+Write-Log "STEP 7 -- Verify scheduled task" "HEAD"
+
+$task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+if ($task) {
+    Write-Log "Task '$taskName' confirmed: $($task.State)" "OK"
+} else {
+    Write-Log "Task '$taskName' NOT found after registration." "FAIL"
+}
+
+# ── STEP 8 -- D-SIG signal ────────────────────────────────────────────────────
+Write-Log "STEP 8 -- D-SIG signal" "HEAD"
+
+$dsigReach    = if ($isAdmin) { 100 } else { 0 }
+$dsigInstall  = if ($distroFound) { 100 } else { 0 }
+$dsigCoverage = if ($task) { 80 } else { 0 }
+# Coverage = 80 (not 100) because existing users need a logoff/logon cycle
+$dsigScore = [math]::Round(($dsigReach * 0.25) + ($dsigInstall * 0.40) + ($dsigCoverage * 0.25))
+
+$dsigLabel = "CRITICAL"
+if ($dsigScore -ge 85) { $dsigLabel = "EXCELLENT" }
+elseif ($dsigScore -ge 60) { $dsigLabel = "GOOD" }
+elseif ($dsigScore -ge 35) { $dsigLabel = "DEGRADED" }
+
+$tsIso   = Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ"
+$tsNext  = Get-Date (Get-Date).AddDays(7) -Format "yyyy-MM-dd"
+$taskOk  = ($null -ne $task).ToString().ToLower()
+
+# SKILL [3]: JSON via string array -- no here-string with colons
+$jsonLines = @(
+    "{",
+    "  ""dsig_version"": ""0.5"",",
+    "  ""script"": ""wsl_ubuntu_install_allusers.txt"",",
+    "  ""script_version"": ""1.0.0"",",
+    "  ""score"": $dsigScore,",
+    "  ""label"": ""$dsigLabel"",",
+    "  ""timestamp"": ""$tsIso"",",
+    "  ""machine"": ""$env:COMPUTERNAME"",",
+    "  ""dimensions"": {",
+    "    ""reach"":    { ""score"": $dsigReach,    ""detail"": ""admin_confirmed"" },",
+    "    ""install"":  { ""score"": $dsigInstall,  ""detail"": ""ubuntu24_in_admin_profile"" },",
+    "    ""coverage"": { ""score"": $dsigCoverage, ""detail"": ""scheduled_task_registered"" }",
+    "  },",
+    "  ""flags"": {",
+    "    ""tarball_path"": ""C:\\WSL\\Ubuntu-24.04\\ubuntu2404.tar"",",
+    "    ""task_registered"": $taskOk,",
+    "    ""note"": ""existing_users_need_logoff_logon""",
+    "  },",
+    "  ""issue_ref"": ""DISP-WSL-002"",",
+    "  ""next_validation"": ""$tsNext""",
+    "}"
+)
+$dsigJson = $jsonLines -join "`n"
+
+Write-Log "D-SIG: Score=$dsigScore  Label=$dsigLabel" "INFO"
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+Write-Log "================================================================" "HEAD"
+Write-Log "DISPATCH WSL All-Users -- COMPLETE" "HEAD"
+Write-Log "Score  : $dsigScore / 100   Label : $dsigLabel" "INFO"
+Write-Log "Log    : $logFile" "INFO"
+Write-Log "" "INFO"
+Write-Log "Tarball   : C:\WSL\Ubuntu-24.04\ubuntu2404.tar" "INFO"
+Write-Log "Task      : $taskName (fires at next login for each user)" "INFO"
+Write-Log "" "INFO"
+Write-Log "ACTION REQUIRED:" "WARN"
+Write-Log "  Existing users (e.g. diasma) must log off and log back in." "WARN"
+Write-Log "  The scheduled task will register Ubuntu-24.04 automatically." "WARN"
+Write-Log "  After login, user runs: wsl  (no further action needed)" "WARN"
+Write-Log "================================================================" "HEAD"

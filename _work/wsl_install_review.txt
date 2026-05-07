@@ -1,0 +1,125 @@
+## Analyse du faux négatif au STEP 8
+
+L'installation a **réussi** (`exit 0` à 17:37:17) mais la vérification échoue immédiatement après. La cause est un **timing race condition** : `wsl --list --verbose` est appelé trop tôt, avant que WSL ait fini d'enregistrer la distro dans le registre.
+
+De plus, le même bug de pattern matching du STEP 5 persiste au STEP 8 (ligne `$isInstalled`).
+
+---
+
+## Les 3 correctifs à apporter
+
+### Fix 1 — Race condition : ajouter un délai post-install
+
+```powershell
+# Après le bloc d'installation (après le if (-not $installSuccess))
+if ($installSuccess) {
+    Write-Log "Waiting for WSL registration to complete..." "INFO"
+    Start-Sleep -Seconds 5
+}
+```
+
+### Fix 2 — Pattern matching robuste (STEP 8)
+
+**Ligne actuelle :**
+```powershell
+$verifyList  = wsl --list --verbose 2>&1 | Out-String
+$isInstalled = $verifyList -match "Ubuntu-24.04|ubuntu2404|Ubuntu 24.04"
+```
+
+**Remplacement :**
+```powershell
+$verifyList  = wsl --list --verbose 2>&1 | Out-String
+$isInstalled = ($verifyList -split "`n" | Where-Object {
+    $_ -match "Ubuntu-24\.04|ubuntu2404|Ubuntu\s+24\.04"
+}).Count -gt 0
+```
+
+### Fix 3 — Double vérification via le registre (fail-safe)
+
+Si `wsl --list` échoue encore, fallback sur le registre Windows qui est la source de vérité :
+
+```powershell
+# Fallback registre si wsl --list ne confirme pas
+if (-not $isInstalled) {
+    $lxssPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss"
+    if (Test-Path $lxssPath) {
+        $isInstalled = (Get-ChildItem $lxssPath -ErrorAction SilentlyContinue |
+            Where-Object {
+                (Get-ItemProperty $_.PSPath -Name DistributionName -ErrorAction SilentlyContinue).DistributionName -match "Ubuntu-24\.04|ubuntu2404"
+            }).Count -gt 0
+        if ($isInstalled) {
+            Write-Log "Ubuntu 24.04 confirmed via registry fallback." "OK"
+        }
+    }
+}
+```
+
+---
+
+## Script corrigé complet — STEP 8
+
+Voici le bloc STEP 8 complet à remplacer dans le fichier :
+
+```powershell
+# ── Post-install verification ─────────────────────────────────────────────────
+Write-Log "STEP 8 — Post-install verification" "HEAD"
+
+# Race condition guard: give WSL time to register after install
+if ($installSuccess) {
+    Write-Log "Waiting 5s for WSL registration to settle..." "INFO"
+    Start-Sleep -Seconds 5
+}
+
+$verifyList  = wsl --list --verbose 2>&1 | Out-String
+$isInstalled = ($verifyList -split "`n" | Where-Object {
+    $_ -match "Ubuntu-24\.04|ubuntu2404|Ubuntu\s+24\.04"
+}).Count -gt 0
+
+# Fallback: check registry directly (authoritative source)
+if (-not $isInstalled) {
+    $lxssPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss"
+    if (Test-Path $lxssPath) {
+        $isInstalled = (Get-ChildItem $lxssPath -ErrorAction SilentlyContinue |
+            Where-Object {
+                (Get-ItemProperty $_.PSPath -Name DistributionName -ErrorAction SilentlyContinue).DistributionName -match "Ubuntu-24\.04|ubuntu2404"
+            }).Count -gt 0
+        if ($isInstalled) {
+            Write-Log "Ubuntu 24.04 confirmed via registry fallback." "OK"
+        }
+    }
+}
+
+$wslVersion = ""
+try {
+    $wslVerRaw = wsl --version 2>&1 | Out-String
+    $wslVerRaw -split "`n" | Select-Object -First 3 | ForEach-Object {
+        Write-Log $_ "INFO"
+    }
+    $wslVersion = ($wslVerRaw -split "`n" | Select-Object -First 1).Trim()
+} catch {
+    Write-Log "Could not retrieve WSL version: $_" "WARN"
+}
+
+if ($isInstalled) {
+    Write-Log "Ubuntu 24.04 is registered in WSL." "OK"
+    Write-Log "IMPORTANT: Initial configuration (username/password) must be done" "WARN"
+    Write-Log "           by the end user in a WSL terminal session." "WARN"
+    Write-Log "           Instruct user to: Start > Ubuntu > set username + password" "WARN"
+    $dsigInstall = 100
+} else {
+    Write-Log "Ubuntu 24.04 NOT found in WSL registration." "FAIL"
+    $dsigInstall = 0
+}
+```
+
+---
+
+## Résumé des causes et fixes
+
+| Problème | Cause | Fix |
+|---|---|---|
+| Faux négatif STEP 8 | Race condition — vérification trop rapide après install | `Start-Sleep -Seconds 5` |
+| Pattern matching fragile | `*` de préfixe + padding variable dans `wsl --list` | Split ligne par ligne + regex stricte |
+| Aucun fallback | Un seul chemin de vérification | Double vérification via registre HKCU |
+
+La situation actuelle sur la machine est saine — Ubuntu 24.04 est installé et configuré (`dravitch@NRC063774`). Ces correctifs sont à intégrer dans le script pour les prochains déploiements.

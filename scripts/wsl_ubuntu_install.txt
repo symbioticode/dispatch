@@ -1,0 +1,474 @@
+# =============================================================================
+# DISPATCH -- FST Team, NRC-CNRC
+# Script      : wsl_ubuntu_install.txt
+# Category    : endpoint-setup
+# Version     : 2.1.0
+# Last tested : 2026-05-06
+# Tested on   : Windows 11 23H2 (Build 22631), Windows 11 24H2 (Build 26100)
+# Author      : FST Team
+# GitLab      : dispatch/scripts/endpoint-setup/wsl_ubuntu_install.txt
+# Issue ref   : DISP-WSL-001
+#
+# PURPOSE
+#   Install WSL2 + Ubuntu 24.04 LTS on NRC-managed Windows endpoints.
+#   Handles pre-existing corrupt WSL state (ERROR_ALREADY_EXISTS),
+#   name changes in wsl --list --online across Windows builds, and
+#   Store/proxy restrictions via --web-download fallback.
+#
+# USAGE (CB-safe -- load via IEX, never run as .ps1 directly)
+#   Get-Content 'C:\support\fstinstall\wsl_ubuntu_install.txt' -Raw -Encoding UTF8 | Invoke-Expression
+#
+# EXECUTION CONTEXT
+#   Must run as Administrator (local or domain admin).
+#   Does NOT require SYSTEM -- wsl operations need a real user context.
+#
+# CONSTRAINTS HANDLED
+#   - CLM active    : no .NET string methods, pipeline-only constructs
+#   - CB safe       : .txt loaded via IEX, no subprocess spawn
+#   - Store blocked : --web-download bypass
+#   - Proxy (NRC)   : web-download goes through system proxy automatically
+#
+# OUTPUT
+#   Console log (colour-coded)
+#   C:\Windows\TEMP\FST_WSL_<timestamp>.html  (deployment report)
+#   C:\Windows\TEMP\FST_WSL_<timestamp>.log   (raw text log)
+#
+# D-SIG DIMENSIONS (for dashboard integration)
+#   reach       : Admin rights confirmed, WSL feature enabled
+#   install     : Ubuntu 24.04 registered and launchable
+#   coverage    : Default user configured (non-root)
+#   reliability : Method used vs last known good
+#
+# KNOWN ISSUES / CHANGE LOG
+#   v1.0 (2025-08)  Initial version. Used: wsl --install -d Ubuntu-24.04
+#                   BROKE: ERROR_ALREADY_EXISTS on corrupt state; invalid
+#                   distro name on some Win11 24H2 builds.
+#   v2.0 (2026-05)  Full rewrite. See DISP-WSL-001 for root cause analysis.
+#                   Added: distro name discovery, corrupt-state remediation,
+#                   --web-download fallback, D-SIG signal output.
+#   v2.1 (2026-05)  STEP 5 + STEP 8 fix. See DISP-WSL-001 for root cause.
+#                   Fixed: false negative in post-install verification caused
+#                   by race condition (WSL registration lag) and fragile
+#                   pattern matching against wsl --list --verbose output
+#                   (asterisk prefix + variable padding). Added: registry
+#                   fallback as authoritative verification source.
+# =============================================================================
+
+# -- Privilege check ----------------------------------------------------------
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")
+if (-not $isAdmin) {
+    Write-Host "[FAIL] This script requires Administrator privileges." -ForegroundColor Red
+    Write-Host "       Reload via BeyondTrust or RDP with an admin account." -ForegroundColor Yellow
+    exit 1
+}
+
+# -- Logging setup ------------------------------------------------------------
+$ts        = Get-Date -Format "yyyyMMdd_HHmmss"
+$logFile   = "C:\Windows\TEMP\FST_WSL_$ts.log"
+$htmlFile  = "C:\Windows\TEMP\FST_WSL_$ts.html"
+$machine   = $env:COMPUTERNAME
+$logLines  = [System.Collections.Generic.List[string]]::new()
+
+function Write-Log {
+    param([string]$msg, [string]$level = "INFO")
+    $line = "[$(Get-Date -Format 'HH:mm:ss')] [$level] $msg"
+    switch ($level) {
+        "OK"   { Write-Host $line -ForegroundColor Green }
+        "WARN" { Write-Host $line -ForegroundColor Yellow }
+        "FAIL" { Write-Host $line -ForegroundColor Red }
+        "HEAD" { Write-Host "`n$line" -ForegroundColor Cyan }
+        default{ Write-Host $line }
+    }
+    $logLines.Add($line)
+    Add-Content -Path $logFile -Value $line -Encoding UTF8
+}
+
+Write-Log "============================================================" "HEAD"
+Write-Log "DISPATCH wsl_ubuntu_install.txt v2.1.0" "HEAD"
+Write-Log "Machine  : $machine" "INFO"
+Write-Log "User     : $env:USERNAME" "INFO"
+Write-Log "Log file : $logFile" "INFO"
+Write-Log "============================================================" "HEAD"
+
+# -- Windows build check ------------------------------------------------------
+Write-Log "STEP 1 -- Environment check" "HEAD"
+
+$build = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name CurrentBuild).CurrentBuild
+$displayVer = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name DisplayVersion -ErrorAction SilentlyContinue).DisplayVersion
+Write-Log "Windows Build : $build  DisplayVersion : $displayVer" "INFO"
+
+if ([int]$build -lt 19041) {
+    Write-Log "Build $build is below WSL2 minimum (19041). Cannot proceed." "FAIL"
+    exit 1
+}
+Write-Log "Build $build meets WSL2 minimum requirement." "OK"
+
+# -- WSL feature state --------------------------------------------------------
+Write-Log "STEP 2 -- WSL feature detection" "HEAD"
+
+$vmpState = (Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -ErrorAction SilentlyContinue).State
+$wslState  = (Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux -ErrorAction SilentlyContinue).State
+Write-Log "VirtualMachinePlatform : $vmpState" "INFO"
+Write-Log "Subsystem-Linux        : $wslState" "INFO"
+
+$needsReboot = $false
+
+if ($vmpState -ne "Enabled") {
+    Write-Log "Enabling VirtualMachinePlatform..." "INFO"
+    dism.exe /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart | Out-Null
+    $needsReboot = $true
+    Write-Log "VirtualMachinePlatform enabled (reboot pending)." "OK"
+}
+
+if ($wslState -ne "Enabled") {
+    Write-Log "Enabling Microsoft-Windows-Subsystem-Linux..." "INFO"
+    dism.exe /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart | Out-Null
+    $needsReboot = $true
+    Write-Log "Subsystem-Linux enabled (reboot pending)." "OK"
+}
+
+if ($needsReboot) {
+    Write-Log "Features were just enabled. A REBOOT IS REQUIRED before WSL will work." "WARN"
+    Write-Log "Reboot the machine, then re-run this script." "WARN"
+    Write-Log "Script halting -- reboot required before continuing." "FAIL"
+    exit 2
+}
+
+Write-Log "All WSL features already enabled. No reboot needed." "OK"
+
+# -- Corrupt WSL state remediation --------------------------------------------
+# Root cause of ERROR_ALREADY_EXISTS:
+#   A prior failed install left a partial Ubuntu registration in the WSL registry
+#   at HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss
+#   The fix is to unregister the broken entry before re-installing.
+Write-Log "STEP 3 -- Check for corrupt WSL state (ERROR_ALREADY_EXISTS)" "HEAD"
+
+$lxssPath  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss"
+$staleKeys = @()
+
+if (Test-Path $lxssPath) {
+    $keys = Get-ChildItem $lxssPath -ErrorAction SilentlyContinue
+    foreach ($key in $keys) {
+        $distName = (Get-ItemProperty $key.PSPath -Name DistributionName -ErrorAction SilentlyContinue).DistributionName
+        $basePath  = (Get-ItemProperty $key.PSPath -Name BasePath -ErrorAction SilentlyContinue).BasePath
+        $state     = (Get-ItemProperty $key.PSPath -Name State -ErrorAction SilentlyContinue).State
+        # State 1 = Normal, State 4 = Installing (stuck/corrupt)
+        if ($state -and $state -ne 1) {
+            Write-Log "Stale/corrupt entry found: $distName  State=$state  Path=$basePath" "WARN"
+            $staleKeys += $key.PSPath
+        } elseif ($distName -match "Ubuntu") {
+            Write-Log "Existing Ubuntu entry: $distName  State=$state" "INFO"
+        }
+    }
+}
+
+if ($staleKeys.Count -gt 0) {
+    Write-Log "Removing $($staleKeys.Count) stale WSL registry entry/entries..." "INFO"
+    foreach ($k in $staleKeys) {
+        Remove-Item $k -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log "Removed: $k" "OK"
+    }
+    Write-Log "Stale entries cleaned. ERROR_ALREADY_EXISTS should no longer occur." "OK"
+} else {
+    Write-Log "No stale/corrupt entries found." "OK"
+}
+
+# -- Discover correct distro name for this build ------------------------------
+# Microsoft changed distro names between WSL versions and Windows builds.
+# We query the live online list instead of hardcoding the name.
+# Priority: Ubuntu-24.04 -> ubuntu2404 -> Ubuntu (latest default)
+Write-Log "STEP 4 -- Discover Ubuntu 24.04 distribution name" "HEAD"
+
+$targetDistro = $null
+$onlineList   = ""
+
+try {
+    $onlineList = wsl --list --online 2>&1 | Out-String
+    Write-Log "Online distro list retrieved." "OK"
+} catch {
+    Write-Log "Could not retrieve online distro list. Will use --web-download fallback." "WARN"
+}
+
+$candidates = @("Ubuntu-24.04", "ubuntu2404", "Ubuntu24.04", "Ubuntu 24.04")
+foreach ($c in $candidates) {
+    if ($onlineList -match [regex]::Escape($c)) {
+        $targetDistro = $c
+        Write-Log "Distro name found in online list: $targetDistro" "OK"
+        break
+    }
+}
+
+if (-not $targetDistro) {
+    # Fallback: try Ubuntu-24.04 anyway -- some builds show it only after update
+    $targetDistro = "Ubuntu-24.04"
+    Write-Log "Distro name not found in online list. Defaulting to: $targetDistro" "WARN"
+    Write-Log "If install fails, check: wsl --list --online" "WARN"
+}
+
+# -- Check if Ubuntu 24.04 is already properly installed ---------------------
+# FIX v2.1: Split line-by-line before matching to avoid false negatives caused
+# by the asterisk (*) prefix on the default distro and variable column padding
+# in wsl --list --verbose output. Registry fallback added as authoritative
+# secondary check.
+Write-Log "STEP 5 -- Check existing Ubuntu installations" "HEAD"
+
+$installedList = wsl --list --verbose 2>&1 | Out-String
+Write-Log "Currently installed distributions:" "INFO"
+Write-Log $installedList "INFO"
+
+$ubuntu24Installed = ($installedList -split "`n" | Where-Object {
+    $_ -match "Ubuntu-24\.04|ubuntu2404|Ubuntu\s+24\.04"
+}).Count -gt 0
+
+# Registry fallback (authoritative) if wsl --list pattern match fails
+if (-not $ubuntu24Installed) {
+    if (Test-Path $lxssPath) {
+        $ubuntu24Installed = (Get-ChildItem $lxssPath -ErrorAction SilentlyContinue |
+            Where-Object {
+                (Get-ItemProperty $_.PSPath -Name DistributionName -ErrorAction SilentlyContinue).DistributionName -match "Ubuntu-24\.04|ubuntu2404"
+            }).Count -gt 0
+        if ($ubuntu24Installed) {
+            Write-Log "Ubuntu 24.04 detected via registry fallback (wsl --list pattern missed it)." "WARN"
+        }
+    }
+}
+
+if ($ubuntu24Installed) {
+    Write-Log "Ubuntu 24.04 is already installed and registered." "OK"
+    Write-Log "Skipping installation. If the distro is broken, unregister first with:" "WARN"
+    Write-Log "  wsl --unregister Ubuntu-24.04" "WARN"
+} else {
+    # -- WSL update (required before install on some builds) ------------------
+    Write-Log "STEP 6 -- Update WSL kernel" "HEAD"
+
+    try {
+        Write-Log "Running: wsl --update --web-download" "INFO"
+        wsl --update --web-download 2>&1 | ForEach-Object { Write-Log $_ "INFO" }
+        Write-Log "WSL kernel updated." "OK"
+    } catch {
+        Write-Log "WSL update failed (non-fatal): $_" "WARN"
+    }
+
+    try {
+        wsl --set-default-version 2 2>&1 | Out-Null
+        Write-Log "WSL default version set to 2." "OK"
+    } catch {
+        Write-Log "Could not set WSL default version (may already be 2): $_" "WARN"
+    }
+
+    # -- Install Ubuntu 24.04 -------------------------------------------------
+    Write-Log "STEP 7 -- Install $targetDistro" "HEAD"
+    Write-Log "Using --web-download to bypass Store/proxy restrictions." "INFO"
+    Write-Log "This may take 3-8 minutes depending on network speed." "INFO"
+
+    $installSuccess = $false
+    $methodUsed     = "none"
+
+    # Method A: web-download (primary -- bypasses Store GPO and proxy issues)
+    try {
+        Write-Log "Method A: wsl --install -d $targetDistro --web-download --no-launch" "INFO"
+        $proc = Start-Process -FilePath "wsl.exe" `
+            -ArgumentList "--install", "-d", $targetDistro, "--web-download", "--no-launch" `
+            -Wait -PassThru -NoNewWindow
+        if ($proc.ExitCode -eq 0) {
+            $installSuccess = $true
+            $methodUsed     = "wsl-install-webdownload"
+            Write-Log "Method A succeeded (exit 0)." "OK"
+        } else {
+            Write-Log "Method A exited with code $($proc.ExitCode). Trying Method B." "WARN"
+        }
+    } catch {
+        Write-Log "Method A threw exception: $_" "WARN"
+    }
+
+    # Method B: without web-download (in case corporate proxy works for wsl)
+    if (-not $installSuccess) {
+        try {
+            Write-Log "Method B: wsl --install -d $targetDistro --no-launch" "INFO"
+            $proc = Start-Process -FilePath "wsl.exe" `
+                -ArgumentList "--install", "-d", $targetDistro, "--no-launch" `
+                -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -eq 0) {
+                $installSuccess = $true
+                $methodUsed     = "wsl-install-default"
+                Write-Log "Method B succeeded (exit 0)." "OK"
+            } else {
+                Write-Log "Method B exited with code $($proc.ExitCode)." "WARN"
+            }
+        } catch {
+            Write-Log "Method B threw exception: $_" "WARN"
+        }
+    }
+
+    if (-not $installSuccess) {
+        Write-Log "Both install methods failed. Manual remediation required." "FAIL"
+        Write-Log "Recommended next steps:" "WARN"
+        Write-Log "  1. Run: wsl --list --online  (verify distro name)" "WARN"
+        Write-Log "  2. Run: wsl --unregister Ubuntu-24.04  (if partially registered)" "WARN"
+        Write-Log "  3. Re-run this script" "WARN"
+        Write-Log "  4. If still failing: open GitLab issue DISP-WSL and attach this log." "WARN"
+    }
+}
+
+# -- Post-install verification ------------------------------------------------
+# FIX v2.1: Added Start-Sleep guard to prevent race condition where WSL
+# registration has not yet propagated when wsl --list --verbose is called
+# immediately after a successful install. Registry fallback added as
+# authoritative secondary check (same logic as STEP 5).
+Write-Log "STEP 8 -- Post-install verification" "HEAD"
+
+# Race condition guard: give WSL time to register after a fresh install
+if ($installSuccess) {
+    Write-Log "Waiting 5s for WSL registration to settle..." "INFO"
+    Start-Sleep -Seconds 5
+}
+
+$verifyList  = wsl --list --verbose 2>&1 | Out-String
+$isInstalled = ($verifyList -split "`n" | Where-Object {
+    $_ -match "Ubuntu-24\.04|ubuntu2404|Ubuntu\s+24\.04"
+}).Count -gt 0
+
+# Registry fallback (authoritative) if wsl --list pattern match fails
+if (-not $isInstalled) {
+    if (Test-Path $lxssPath) {
+        $isInstalled = (Get-ChildItem $lxssPath -ErrorAction SilentlyContinue |
+            Where-Object {
+                (Get-ItemProperty $_.PSPath -Name DistributionName -ErrorAction SilentlyContinue).DistributionName -match "Ubuntu-24\.04|ubuntu2404"
+            }).Count -gt 0
+        if ($isInstalled) {
+            Write-Log "Ubuntu 24.04 confirmed via registry fallback." "OK"
+        }
+    }
+}
+
+$wslVersion = ""
+try {
+    $wslVerRaw = wsl --version 2>&1 | Out-String
+    # Extract first version lines (CLM-safe -- no .Split or .Substring)
+    $wslVerRaw -split "`n" | Select-Object -First 3 | ForEach-Object {
+        Write-Log $_ "INFO"
+    }
+    $wslVersion = ($wslVerRaw -split "`n" | Select-Object -First 1).Trim()
+} catch {
+    Write-Log "Could not retrieve WSL version: $_" "WARN"
+}
+
+if ($isInstalled) {
+    Write-Log "Ubuntu 24.04 is registered in WSL." "OK"
+    Write-Log "IMPORTANT: Initial configuration (username/password) must be done" "WARN"
+    Write-Log "           by the end user in a WSL terminal session." "WARN"
+    Write-Log "           Instruct user to: Start > Ubuntu > set username + password" "WARN"
+    $dsigInstall = 100
+} else {
+    Write-Log "Ubuntu 24.04 NOT found in WSL registration." "FAIL"
+    $dsigInstall = 0
+}
+
+# -- D-SIG signal (minimal -- full integration handled by deploy.txt) ---------
+Write-Log "STEP 9 -- D-SIG signal" "HEAD"
+
+$dsigReach    = if ($isAdmin) { 100 } else { 0 }
+$dsigCoverage = if ($isInstalled) { 50 } else { 0 }  # Full score requires user config
+$dsigScore    = [math]::Round(($dsigReach * 0.25) + ($dsigInstall * 0.40) + ($dsigCoverage * 0.25))
+
+$dsigLabel = switch ($true) {
+    { $dsigScore -ge 85 } { "EXCELLENT" }
+    { $dsigScore -ge 60 } { "GOOD"      }
+    { $dsigScore -ge 35 } { "DEGRADED"  }
+    default                { "CRITICAL"  }
+}
+
+$dsigJson = @"
+{
+  "dsig_version": "0.5",
+  "script": "wsl_ubuntu_install.txt",
+  "script_version": "2.1.0",
+  "score": $dsigScore,
+  "label": "$dsigLabel",
+  "timestamp": "$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ')",
+  "machine": "$machine",
+  "dimensions": {
+    "reach":    { "score": $dsigReach,    "detail": "admin_confirmed" },
+    "install":  { "score": $dsigInstall,  "detail": "ubuntu24_registered" },
+    "coverage": { "score": $dsigCoverage, "detail": "user_config_pending" }
+  },
+  "flags": {
+    "method_used": "$methodUsed",
+    "wsl_version": "$wslVersion",
+    "distro_name_used": "$targetDistro",
+    "stale_entries_removed": $($staleKeys.Count -gt 0 | ForEach-Object { $_.ToString().ToLower() })
+  },
+  "issue_ref": "DISP-WSL-001",
+  "next_validation": "$(Get-Date (Get-Date).AddDays(7) -Format 'yyyy-MM-dd')"
+}
+"@
+
+Write-Log "D-SIG: Score=$dsigScore  Label=$dsigLabel" "INFO"
+
+# -- HTML report --------------------------------------------------------------
+Write-Log "STEP 10 -- Generating HTML report" "HEAD"
+
+$logBody = ($logLines | ForEach-Object {
+    $colour = if ($_ -match "\[OK\]")   { "#2ecc71" }
+         elseif ($_ -match "\[FAIL\]")  { "#e74c3c" }
+         elseif ($_ -match "\[WARN\]")  { "#f39c12" }
+         elseif ($_ -match "\[HEAD\]")  { "#3498db" }
+         else                           { "#ecf0f1" }
+    "<div style='color:$colour;font-family:Consolas,monospace;font-size:12px;padding:1px 0'>$_</div>"
+}) -join ""
+
+$labelColour = switch ($dsigLabel) {
+    "EXCELLENT" { "#2ecc71" }
+    "GOOD"      { "#f39c12" }
+    "DEGRADED"  { "#e67e22" }
+    default     { "#e74c3c" }
+}
+
+$html = @"
+<!DOCTYPE html><html><head><meta charset='UTF-8'>
+<title>FST Dispatch -- WSL Install Report</title>
+<style>body{background:#1a1a2e;color:#ecf0f1;font-family:Arial,sans-serif;margin:0;padding:20px}
+.header{background:#16213e;border-left:4px solid #0f3460;padding:16px 20px;margin-bottom:20px;border-radius:4px}
+.badge{display:inline-block;padding:6px 16px;border-radius:4px;font-weight:bold;font-size:18px;color:#1a1a2e}
+.section{background:#16213e;border-radius:4px;padding:16px;margin-bottom:16px}
+.logbox{background:#0d0d1a;padding:12px;border-radius:4px;max-height:500px;overflow-y:auto}
+pre{background:#0d0d1a;padding:12px;border-radius:4px;overflow-x:auto;font-size:11px}</style>
+</head><body>
+<div class='header'>
+  <div style='font-size:20px;font-weight:bold;margin-bottom:8px'>DISPATCH -- WSL Ubuntu Install Report</div>
+  <div>Machine: <strong>$machine</strong> &nbsp;|&nbsp; Script: wsl_ubuntu_install.txt v2.1.0 &nbsp;|&nbsp; $(Get-Date -Format 'yyyy-MM-dd HH:mm')</div>
+</div>
+<div class='section'>
+  <div style='font-size:14px;font-weight:bold;margin-bottom:12px;color:#3498db'>D-SIG SIGNAL</div>
+  <span class='badge' style='background:$labelColour'>$dsigLabel -- $dsigScore/100</span>
+  <span style='margin-left:16px;color:#95a5a6;font-size:13px'>Issue ref: DISP-WSL-001</span>
+</div>
+<div class='section'>
+  <div style='font-size:14px;font-weight:bold;margin-bottom:8px;color:#3498db'>DEPLOYMENT LOG</div>
+  <div class='logbox'>$logBody</div>
+</div>
+<div class='section'>
+  <div style='font-size:14px;font-weight:bold;margin-bottom:8px;color:#3498db'>D-SIG JSON</div>
+  <pre>$dsigJson</pre>
+</div>
+<div class='section' style='font-size:12px;color:#7f8c8d'>
+  FST Team -- NRC-CNRC -- Dispatch v2.1.0 -- Internal use only
+</div>
+</body></html>
+"@
+
+Set-Content -Path $htmlFile -Value $html -Encoding UTF8
+Write-Log "HTML report saved: $htmlFile" "OK"
+
+# -- Final summary ------------------------------------------------------------
+Write-Log "============================================================" "HEAD"
+Write-Log "DISPATCH WSL Install -- COMPLETE" "HEAD"
+Write-Log "Score : $dsigScore / 100   Label : $dsigLabel" "INFO"
+Write-Log "Log   : $logFile" "INFO"
+Write-Log "Report: $htmlFile" "INFO"
+if ($isInstalled) {
+    Write-Log "Next step: User opens Ubuntu from Start menu to set username/password." "WARN"
+} else {
+    Write-Log "FAILED -- open GitLab issue DISP-WSL and attach: $logFile" "FAIL"
+}
+Write-Log "============================================================" "HEAD"
