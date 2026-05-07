@@ -1,0 +1,47 @@
+Get-Content '\\Nrc023237\c$\Software2\wsl\wsl_ubuntu_install.txt' -Raw -Encoding UTF8 | Invoke-Expression
+ou  
+Get-Content 'C:\Software2\wsl\wsl_ubuntu_install.txt' -Raw -Encoding UTF8 | Invoke-Expression
+
+2026-05-07 -- Session 2 : WSL, OpenFOAM, Structure depot
+Etat de depart
+
+VM 104 fonctionnelle
+WSL installe pour l'admin uniquement
+Scripts a la racine, pas de structure de depot
+
+Realise
+WSL
+
+DISP-WSL-001 diagnostique : ERROR_ALREADY_EXISTS cause par une cle
+orpheline dans HKCU:\...\Lxss avec State=4 (installation bloquee).
+Nom de distribution invalide sur certains builds Win11 24H2.
+wsl_ubuntu_install.txt v2.0.1 produit et valide -- gere la remediation
+du registre, decouverte dynamique du nom de distribution, fallback
+--web-download.
+DISP-WSL-002 identifie : wsl --install enregistre la distribution
+uniquement sous HKCU de l'admin. Les autres utilisateurs (ex. diasma)
+voient "no installed distributions".
+wsl_ubuntu_install_allusers.txt v1.0.0 produit -- export tarball vers
+C:\WSL\, tache planifiee FST-WSL-RegisterUser pour enregistrement
+automatique a chaque premier login utilisateur.
+Correction SKILL appliquee : Join-Path limite a 2 segments en
+positionnel sur PS 5.1. Forme correcte :
+Join-Path (Join-Path "a" "b") "c". Reglee dans tous les scripts futurs.
+
+OpenFOAM
+
+Arbitrage OF8 vs OF12 sur Ubuntu 24.04 :
+
+Methode apt (openfoam8) : morte sur 24.04 (apt-key deprecie).
+Compilation source OF8 : faisable avec GCC 11 en parallele (GCC 13
+par defaut incompatible). Non trivial -- a tester sur machine 16 GB.
+OF12 : supporte nativement Ubuntu 24.04, methode apt operationnelle.
+
+
+openfoam12_install_apt.sh v1.0.0 produit -- suit procedure officielle
+openfoam.org/download/12-ubuntu/ avec corrections 24.04 (cle GPG via
+trusted.gpg.d, detection conflit MPICH, nettoyage .bashrc).
+openfoam8_install_source.txt v1.0.0 produit -- GCC 11 force via
+prefs.sh, compilation depuis sources, -j4 par defaut (WSL2-safe).
+Plan valide : OF12 deploye pour Maude (apt, rapide). OF8 teste en
+compilation sur machine 16 GB avant reproduction.

@@ -1,0 +1,26 @@
+
+C:\Users\moazzene\Downloads\Software\Done>hostname
+NRC080564
+
+C:\Users\moazzene\Downloads\Software\Done>dir
+ Volume in drive C has no label.
+ Volume Serial Number is E2CA-2851
+
+ Directory of C:\Users\moazzene\Downloads\Software\Done
+
+2026-05-07  01:54 PM    <DIR>          .
+2026-05-07  01:54 PM    <DIR>          ..
+2026-05-07  12:30 PM     1,200,681,984 Anaconda3-2025.12-2-Windows-x86_64.exe
+2026-05-07  01:29 PM           918,779 contam-x-3.4.0.3-Windows-64bit.zip
+2026-04-08  10:40 AM       769,028,096 DesignBuilder-2025.1.1.004.msi
+2026-05-07  01:18 PM    <DIR>          EnergyPlus-23.1.0-87ed9199d4-Windows-x86_64
+2026-05-07  12:22 PM       153,156,150 EnergyPlus-24.1.0-9d7789a3ac-Windows-x86_64.exe
+2026-05-07  01:31 PM       133,519,819 EnergyPlus-9.4.0-998c4b761e-Windows-x86_64.exe
+2026-05-07  01:29 PM        27,412,813 jeplus_ea_v2.3.0_01.zip
+2026-05-07  01:29 PM        13,740,329 jEPlus_v2.2.0.zip
+2026-05-07  12:20 PM       292,294,296 mendeley-reference-manager-2.144.0.exe
+2026-05-07  12:25 PM       303,301,592 OpenStudioApplication-1.8.0+2722e3e751-Windows.exe
+               9 File(s)  2,894,053,858 bytes
+               3 Dir(s)  1,854,108,430,336 bytes free
+
+C:\Users\moazzene\Downloads\Software\Done>
