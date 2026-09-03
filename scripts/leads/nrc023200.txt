@@ -1,0 +1,26 @@
+Microsoft Windows [Version 10.0.22631.6936]
+(c) Microsoft Corporation. All rights reserved.
+
+C:\Windows\System32>hostname
+NRC023200
+
+C:\Windows\System32>cd C:\Users\Ferrol\Downloads
+
+C:\Users\Ferrol\Downloads>dir
+ Volume in drive C has no label.
+ Volume Serial Number is E2CA-2851
+
+ Directory of C:\Users\Ferrol\Downloads
+
+2026-05-22  11:48 AM    <DIR>          .
+2026-05-05  08:57 AM    <DIR>          ..
+2026-05-15  09:52 AM            97,833 14-energyplus-for-practitioners-required-software.pdf
+2026-05-19  04:14 PM                 0 2049F550
+2026-05-21  09:06 AM       189,989,141 EnergyPlus-26.1.0-6f2e40d102-Windows-x86_64.exe
+2026-05-21  09:07 AM        16,974,276 euclid-0.9.4.4.rbz
+2026-05-21  09:10 AM       118,507,928 inkscape-1.4.4_2026-05-05_dcaf3e7-x64.signed.exe
+2026-05-14  03:54 PM       213,028,216 OpenStudio-3.10.0+86d7e215a1-Windows.exe
+2026-05-21  09:06 AM       155,261,392 SketchUpMake-2017-en-x64.exe
+2026-05-21  09:07 AM       167,344,048 VSCodeUserSetup-x64-1.121.0.exe
+               8 File(s)    861,202,834 bytes
+               2 Dir(s)  416,280,150,016 bytes free

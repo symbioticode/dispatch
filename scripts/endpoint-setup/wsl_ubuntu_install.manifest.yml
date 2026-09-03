@@ -1,0 +1,162 @@
+# =============================================================================
+# DISPATCH — Script Manifest
+# File    : scripts/endpoint-setup/wsl_ubuntu_install.manifest.yml
+# Purpose : Machine-readable metadata + health tracking for Dispatch scripts.
+#           Consumed by the script health dashboard and GitLab CI validation job.
+# =============================================================================
+
+script:
+  name: wsl_ubuntu_install.txt
+  display_name: "WSL2 + Ubuntu 24.04 Install"
+  category: endpoint-setup
+  path: dispatch/scripts/endpoint-setup/wsl_ubuntu_install.txt
+  version: "2.0.0"
+  language: powershell
+  execution_model: txt-iex          # CB-safe: loaded via Get-Content | IEX
+  execution_context: admin-user     # NOT system — wsl needs real user context
+  clm_safe: true
+  cb_safe: true
+
+versioning:
+  # Semantic versioning: MAJOR.MINOR.PATCH
+  # MAJOR: breaking change (rewrite, OS constraint, new mandatory param)
+  # MINOR: new feature or method added
+  # PATCH: bugfix, log message update, D-SIG tweak
+  current: "2.0.0"
+  history:
+    - version: "1.0.0"
+      date: "2025-08-01"
+      author: FST
+      change: "Initial release"
+      issue: ~
+    - version: "2.0.0"
+      date: "2026-05-06"
+      author: FST
+      change: >
+        Full rewrite. Root cause: ERROR_ALREADY_EXISTS from stale LXSS registry
+        entries left by failed installs. Distro name hardcoded to Ubuntu-24.04
+        was invalid on some Win11 24H2 builds. Added: stale-state remediation,
+        dynamic distro name discovery via wsl --list --online, --web-download
+        fallback, D-SIG signal output.
+      issue: DISP-WSL-001
+
+validation:
+  # These checks are run by the GitLab CI job dispatch-script-health
+  # on a scheduled basis (weekly) against the lab VM.
+  last_tested:
+    date: "2026-05-06"
+    tester: FST
+    environment: "Win11 23H2 (22631) — Proxmox lab VM, CB active, CLM active"
+    result: PASS
+    score: 75                       # 75 = GOOD; user config step pending (expected)
+    notes: >
+      Installation succeeded via Method A (--web-download). D-SIG coverage
+      dimension at 50 because user initial config (username/password) not
+      automated — by design (requires interactive user session).
+
+  test_procedure:
+    # Run these steps on the lab VM before merging any change to main
+    steps:
+      - "Snapshot lab VM to pre-test checkpoint"
+      - "Confirm CB sensor active: sc query CarbonBlack"
+      - "Confirm CLM active: $ExecutionContext.SessionState.LanguageMode"
+      - "Stage script: xcopy wsl_ubuntu_install.txt \\\\LABVM\\C$\\support\\fstinstall\\"
+      - "Run via IEX: PsExec64 \\\\LABVM -u DOMAIN\\admin Get-Content ... | IEX"
+      - "Verify: wsl --list --verbose shows Ubuntu-24.04"
+      - "Verify: HTML report generated in C:\\Windows\\TEMP\\"
+      - "Verify: D-SIG score >= 60 (GOOD)"
+      - "Restore VM snapshot after test"
+
+  known_failure_modes:
+    - id: KFM-001
+      trigger: "wsl --update fails due to NRC proxy blocking microsoft.com"
+      impact: "Non-fatal — update step skipped, install proceeds"
+      mitigation: "Handled by catch block — logged as WARN, not FAIL"
+      dsig_effect: "None — update is pre-condition, not a scored dimension"
+
+    - id: KFM-002
+      trigger: "ERROR_ALREADY_EXISTS — stale LXSS registry entry"
+      impact: "Install fails without remediation"
+      mitigation: "Step 3 of script detects State != 1 and removes stale entries"
+      dsig_effect: "score drops to CRITICAL (0) if not remediated"
+
+    - id: KFM-003
+      trigger: "Distro name changed by Microsoft (again)"
+      impact: "wsl --install -d <name> returns 'invalid distribution name'"
+      mitigation: >
+        Step 4 queries wsl --list --online dynamically. If name not found,
+        falls back to Ubuntu-24.04 and logs a WARN. OPEN GITLAB ISSUE if fallback fails.
+      dsig_effect: "score drops to CRITICAL (0)"
+
+lifecycle:
+  # GitLab issue process for this script
+  issue_tracker: "https://gitlabc.nrc-cnrc.gc.ca/fst/dispatch/-/issues"
+  
+  issue_labels:
+    - script-failure       # D-SIG dropped below 35 on any machine
+    - os-regression        # Windows update broke the script
+    - method-blocked       # CB/GPO/proxy started blocking a previously working method
+    - false-positive       # Script reports failure but install actually worked
+    - enhancement          # New feature request
+
+  open_issues:
+    - id: DISP-WSL-001
+      title: "wsl_ubuntu_install v1.0 — ERROR_ALREADY_EXISTS + invalid distro name on 24H2"
+      status: resolved_in_v2.0.0
+      root_cause: >
+        Stale HKCU:\...\Lxss registry key (State=4) left by prior failed install.
+        Distro name Ubuntu-24.04 not recognized by wsl --install on some 24H2 builds.
+      resolution: "v2.0.0 — dynamic discovery + stale state remediation"
+      date_opened: "2026-05-05"
+      date_resolved: "2026-05-06"
+
+  degradation_policy:
+    # If the script's D-SIG score drops below threshold on the lab VM
+    # during scheduled validation, the following process triggers automatically.
+    threshold_for_issue: 35         # DEGRADED or below
+    threshold_for_pin: 60           # GOOD or below — pin version, block merge to main
+    auto_create_issue: true
+    issue_template: |
+      ## Script health alert — {script_name} v{version}
+      
+      **D-SIG score:** {score} ({label})
+      **Date:** {date}
+      **Environment:** {environment}
+      **Triggered by:** Scheduled validation job
+      
+      ### Symptom
+      {error_summary}
+      
+      ### Steps to reproduce
+      1. Deploy `{script_name}` on lab VM (see manifest test_procedure)
+      2. Observe: {observed_behaviour}
+      
+      ### Expected behaviour
+      D-SIG score >= 60 (GOOD), Ubuntu-24.04 registered in wsl --list --verbose
+      
+      ### Known failure modes to check first
+      See `{manifest_path}` → `validation.known_failure_modes`
+      
+      ### Labels
+      `script-failure` `{auto_label}`
+      
+      /assign @fst-on-call
+
+gitlab_ci:
+  # Add this job to .gitlab-ci.yml to enable automated health checks
+  job_name: dispatch-wsl-health-check
+  schedule: "0 8 * * 1"            # Every Monday 08:00
+  runner_tag: fst-lab-windows       # Runner on the lab Windows VM
+  script: |
+    # Run via IEX (CB-safe)
+    Get-Content 'dispatch\scripts\endpoint-setup\wsl_ubuntu_install.txt' -Raw | Invoke-Expression
+    # Parse D-SIG score from log
+    $log = Get-Content (Get-ChildItem C:\Windows\TEMP\FST_WSL_*.log | Sort LastWriteTime | Select -Last 1)
+    $scoreLine = $log | Where-Object { $_ -match "Score=" }
+    if ($scoreLine -match "Score=(\d+)") {
+      $score = [int]$Matches[1]
+      if ($score -lt 35) { exit 1 }   # Fail the CI job — triggers GitLab issue
+    }
+  artifacts:
+    - "C:/Windows/TEMP/FST_WSL_*.html"
+    - "C:/Windows/TEMP/FST_WSL_*.log"
