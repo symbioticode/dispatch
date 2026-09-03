@@ -1,0 +1,80 @@
+# DISPATCH — inspection locale non destructive de dispatch-01
+# Exécution CB-safe : Get-Content .\scripts\lab-vm\inspect-local.txt -Raw | Invoke-Expression
+
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+$os = Get-CimInstance Win32_OperatingSystem
+$computer = Get-CimInstance Win32_ComputerSystem
+$user = Get-LocalUser -Name 'opencode'
+$administrators = @(Get-LocalGroupMember -Group 'Administrators' | ForEach-Object Name)
+$ipv4 = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
+    $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'
+})
+$sshd = Get-Service -Name 'sshd'
+$sshdConfig = 'C:\ProgramData\ssh\sshd_config'
+$authorizedKeys = 'C:\ProgramData\ssh\opencode_authorized_keys'
+$firewallRule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+$nodeCommand = Get-Command node -ErrorAction SilentlyContinue
+$npmCommand = Get-Command npm -ErrorAction SilentlyContinue
+$codexCommand = Get-Command codex.cmd -ErrorAction SilentlyContinue
+$gitCommand = Get-Command git -ErrorAction SilentlyContinue
+
+$acl = if (Test-Path -LiteralPath $authorizedKeys) {
+    @((Get-Acl -LiteralPath $authorizedKeys).Access | ForEach-Object {
+        [ordered]@{
+            identity = $_.IdentityReference.Value
+            rights = $_.FileSystemRights.ToString()
+            inherited = $_.IsInherited
+            type = $_.AccessControlType.ToString()
+        }
+    })
+} else { @() }
+
+$state = [ordered]@{
+    schemaVersion = 1
+    capturedAt = (Get-Date).ToUniversalTime().ToString('o')
+    computerName = $env:COMPUTERNAME
+    os = [ordered]@{
+        caption = $os.Caption
+        version = $os.Version
+        build = $os.BuildNumber
+        architecture = $os.OSArchitecture
+    }
+    identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    membership = [ordered]@{
+        domain = $computer.Domain
+        workgroup = $computer.Workgroup
+        partOfDomain = [bool]$computer.PartOfDomain
+    }
+    opencode = [ordered]@{
+        enabled = [bool]$user.Enabled
+        administrator = $administrators -contains "$($env:COMPUTERNAME)\opencode"
+    }
+    network = [ordered]@{
+        ipv4 = @($ipv4 | ForEach-Object IPAddress)
+    }
+    tools = [ordered]@{
+        git = [ordered]@{ present = [bool]$gitCommand; version = if ($gitCommand) { (& git --version) } else { $null } }
+        node = [ordered]@{ present = [bool]$nodeCommand; version = if ($nodeCommand) { (& node --version) } else { $null } }
+        npm = [ordered]@{ present = [bool]$npmCommand; version = if ($npmCommand) { (& npm --version) } else { $null } }
+        codex = [ordered]@{ present = [bool]$codexCommand; version = if ($codexCommand) { (& codex --version) } else { $null }; path = if ($codexCommand) { $codexCommand.Source } else { $null } }
+    }
+    ssh = [ordered]@{
+        serviceStatus = $sshd.Status.ToString()
+        serviceStartType = $sshd.StartType.ToString()
+        executablePresent = Test-Path -LiteralPath 'C:\Program Files\OpenSSH\sshd.exe'
+        passwordAuthenticationDisabled = [bool](Select-String -LiteralPath $sshdConfig -Pattern '^\s*PasswordAuthentication\s+no\s*$')
+        pubkeyAuthenticationEnabled = [bool](Select-String -LiteralPath $sshdConfig -Pattern '^\s*PubkeyAuthentication\s+yes\s*$')
+        authorizedKeysPresent = Test-Path -LiteralPath $authorizedKeys
+        authorizedKeysAcl = $acl
+        firewallEnabled = if ($firewallRule) { $firewallRule.Enabled.ToString() } else { 'RuleAbsent' }
+    }
+    workspace = [ordered]@{
+        dispatch = Test-Path -LiteralPath 'C:\TEMP\dispatch'
+        inbound = Test-Path -LiteralPath 'C:\TEMP\kbm-inbound'
+        outbound = Test-Path -LiteralPath 'C:\TEMP\kbm-outbound'
+        gitMetadata = Test-Path -LiteralPath 'C:\TEMP\dispatch\.git'
+    }
+}
+
+$state | ConvertTo-Json -Depth 8

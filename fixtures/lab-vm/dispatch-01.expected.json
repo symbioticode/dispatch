@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "computerName": "NRC0",
+  "osCaptionPattern": "Windows 11 Enterprise",
+  "architecture": "64-bit",
+  "identity": "NRC0\\opencode",
+  "workgroup": "WORKGROUP",
+  "partOfDomain": false,
+  "opencodeEnabled": true,
+  "opencodeIsAdministrator": true,
+  "ipv4": "132.246.109.233",
+  "nodeMajor": 24,
+  "npmPresent": true,
+  "codexPresent": true,
+  "codexCmdSuffix": "AppData\\Roaming\\npm\\codex.cmd",
+  "gitPresent": true,
+  "sshdStatus": "Running",
+  "sshdStartType": "Automatic",
+  "sshdExe": "C:\\Program Files\\OpenSSH\\sshd.exe",
+  "authorizedKeysFile": "C:\\ProgramData\\ssh\\opencode_authorized_keys",
+  "passwordAuthentication": false,
+  "pubkeyAuthentication": true,
+  "authorizedKeysAclIdentities": [
+    "NT AUTHORITY\\SYSTEM",
+    "BUILTIN\\Administrators"
+  ],
+  "exchangeInbound": "C:\\TEMP\\kbm-inbound",
+  "exchangeOutbound": "C:\\TEMP\\kbm-outbound"
+}
+

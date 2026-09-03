@@ -1,0 +1,57 @@
+# DISPATCH — vérification reproductible de la baseline locale dispatch-01
+# Exécution CB-safe : Get-Content .\scripts\lab-vm\verify-local.txt -Raw | Invoke-Expression
+
+$ErrorActionPreference = 'Stop'
+$root = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
+$expectedPath = Join-Path $root 'fixtures\lab-vm\dispatch-01.expected.json'
+$inspectPath = Join-Path $root 'scripts\lab-vm\inspect-local.txt'
+$expected = Get-Content -LiteralPath $expectedPath -Raw | ConvertFrom-Json
+$inspectOutput = & ([scriptblock]::Create((Get-Content -LiteralPath $inspectPath -Raw)))
+$actual = ($inspectOutput -join [Environment]::NewLine) | ConvertFrom-Json
+$failures = [System.Collections.Generic.List[string]]::new()
+
+function Test-BaselineValue {
+    param([string]$Name, [bool]$Condition, [string]$Actual)
+    if ($Condition) {
+        Write-Output ("PASS {0}: {1}" -f $Name, $Actual)
+    } else {
+        Write-Output ("FAIL {0}: {1}" -f $Name, $Actual)
+        $failures.Add($Name)
+    }
+}
+
+Test-BaselineValue 'computer.name' ($actual.computerName -eq $expected.computerName) $actual.computerName
+Test-BaselineValue 'os.edition' ($actual.os.caption -match $expected.osCaptionPattern) $actual.os.caption
+Test-BaselineValue 'os.architecture' ($actual.os.architecture -eq $expected.architecture) $actual.os.architecture
+Test-BaselineValue 'identity' ($actual.identity -eq $expected.identity) $actual.identity
+Test-BaselineValue 'membership.workgroup' (($actual.membership.workgroup -eq $expected.workgroup) -and ($actual.membership.partOfDomain -eq $expected.partOfDomain)) ("{0}; PartOfDomain={1}" -f $actual.membership.workgroup,$actual.membership.partOfDomain)
+Test-BaselineValue 'opencode.enabled' ($actual.opencode.enabled -eq $expected.opencodeEnabled) $actual.opencode.enabled
+Test-BaselineValue 'opencode.administrator' ($actual.opencode.administrator -eq $expected.opencodeIsAdministrator) $actual.opencode.administrator
+Test-BaselineValue 'network.ipv4' ($actual.network.ipv4 -contains $expected.ipv4) ($actual.network.ipv4 -join ',')
+$nodeMajor = if ($actual.tools.node.version -match '^v(\d+)') { [int]$Matches[1] } else { -1 }
+Test-BaselineValue 'tools.node.major' ($nodeMajor -eq $expected.nodeMajor) $actual.tools.node.version
+Test-BaselineValue 'tools.npm.present' ($actual.tools.npm.present -eq $expected.npmPresent) $actual.tools.npm.present
+Test-BaselineValue 'tools.codex.present' ($actual.tools.codex.present -eq $expected.codexPresent) $actual.tools.codex.present
+Test-BaselineValue 'tools.codex.path' ($actual.tools.codex.path -like "*$($expected.codexCmdSuffix)") $actual.tools.codex.path
+Test-BaselineValue 'tools.git.present' ($actual.tools.git.present -eq $expected.gitPresent) $actual.tools.git.present
+Test-BaselineValue 'ssh.service' (($actual.ssh.serviceStatus -eq $expected.sshdStatus) -and ($actual.ssh.serviceStartType -eq $expected.sshdStartType)) ("{0}/{1}" -f $actual.ssh.serviceStatus,$actual.ssh.serviceStartType)
+Test-BaselineValue 'ssh.executable' $actual.ssh.executablePresent $expected.sshdExe
+Test-BaselineValue 'ssh.password-disabled' $actual.ssh.passwordAuthenticationDisabled $actual.ssh.passwordAuthenticationDisabled
+Test-BaselineValue 'ssh.pubkey-enabled' $actual.ssh.pubkeyAuthenticationEnabled $actual.ssh.pubkeyAuthenticationEnabled
+Test-BaselineValue 'ssh.authorized-keys' $actual.ssh.authorizedKeysPresent $expected.authorizedKeysFile
+$actualAcl = @($actual.ssh.authorizedKeysAcl | ForEach-Object identity | Sort-Object -Unique)
+$expectedAcl = @($expected.authorizedKeysAclIdentities | Sort-Object -Unique)
+$aclMatch = (($actualAcl -join '|') -eq ($expectedAcl -join '|')) -and -not @($actual.ssh.authorizedKeysAcl | Where-Object { $_.inherited -or $_.type -ne 'Allow' -or $_.rights -notmatch 'Read' }).Count
+Test-BaselineValue 'ssh.authorized-keys-acl' $aclMatch ($actualAcl -join ',')
+Test-BaselineValue 'ssh.firewall' ($actual.ssh.firewallEnabled -eq 'True') $actual.ssh.firewallEnabled
+Test-BaselineValue 'workspace.dispatch' $actual.workspace.dispatch 'C:\TEMP\dispatch'
+Test-BaselineValue 'workspace.inbound' $actual.workspace.inbound $expected.exchangeInbound
+Test-BaselineValue 'workspace.outbound' $actual.workspace.outbound $expected.exchangeOutbound
+Test-BaselineValue 'workspace.no-git-metadata' (-not $actual.workspace.gitMetadata) $actual.workspace.gitMetadata
+
+if ($failures.Count) {
+    Write-Output ("BASELINE=FAIL ({0})" -f ($failures -join ','))
+    throw "La baseline comporte $($failures.Count) écart(s)."
+}
+Write-Output 'BASELINE=PASS'
+
