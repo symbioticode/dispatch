@@ -215,10 +215,76 @@ HTML reports in the same directory are gitignored.
 | Node → GitLab | SSH | 22 | node → gitlabc.nrc-cnrc.gc.ca |
 | Target → NRC proxy | HTTP | 8080 | target → paz.nrc.gc.ca |
 | netpulse-vm → node | SSH | 22 | operator → node |
+| Node/staging → package share (NRC-Software) | SMB | 445 | staging host → `NRC063774.ds.nrc.ca` |
 
 ---
 
-## 8. Known Constraints Matrix
+## 8. Shared Software Repository (NRC-Software)
+
+Une source de vérité binaire est fournie par un **partage réseau dédié** pour alimenter le
+staging des paquets avant installation. Cela répond à la redistribution Phase 2 : les
+installeurs propriétaires (ex. Cisco Secure Client MSI) restent sur l'infrastructure NRC
+interne, **jamais publiés sur GitLab/GitHub**.
+
+### Emplacement (hostname, pas d'IP)
+
+- **Hôte** : `NRC063774.ds.nrc.ca` (poste FST de référence, déjà dans le domaine `ds.nrc.ca`)
+- **Chemin UNC** : `\\NRC063774.ds.nrc.ca\NRC-Software`
+- **Chemin local** : `D:\dispatch-packages\` sur `NRC063774`
+- **Structure** : `app/version/fichier` (ex. `cisco-secure-client/5.1.1.42/cisco-secure-client-win-5.1.1.42-core-vpn-predeploy-k9.msi`)
+
+> Règle « hostnames toujours, jamais les IPs » : le partage est référencé uniquement par son
+> hostname `NRC063774.ds.nrc.ca`. Aucune adresse IP n'apparaît dans le code versionné.
+
+### Contenu actuel
+
+| Application | Version | Fichier | Type |
+|---|---|---|---|
+| Cisco Secure Client | 5.1.1.42 | `cisco-secure-client/5.1.1.42/cisco-secure-client-win-5.1.1.42-core-vpn-predeploy-k9.msi` | MSI |
+| Cisco Secure Client | 5.1.2.42 | `cisco-secure-client/5.1.2.42/cisco-secure-client-win-5.1.2.42-core-vpn-predeploy-k9.msi` | MSI |
+| Nextcloud Desktop | 33.0.5 | `nextcloud/33.0.5/Nextcloud-33.0.5-x64.msi` | MSI |
+| Microsoft Teams | latest | `microsoft-teams/latest/MSTeamsSetup.exe` | EXE |
+
+Accompagné de `catalog.json` (catalogue binaire) et `SHA256SUMS.txt` (intégrité).
+
+### Architecture d'accès — staging séparé (option B)
+
+L'installation **ne lit jamais directement depuis le partage** à l'exécution. Le flux est
+découpé en deux temps, pour que `deploy.txt` (logique d'installation) reste **indépendant
+du réseau** au moment de l'exécution et testable en DryRun sans connectivité :
+
+1. **Staging (en amont, hors `deploy.txt`)** : un script CB-safe (`sync-packages.txt`)
+   copie les paquets du partage `\\NRC063774...\NRC-Software` vers `packages\` **local**
+   sur le node, en vérifiant `SHA256SUMS.txt`. Ceci isole « où sont les paquets »
+   (source de vérité = partage) de « comment on les installe » (logique `deploy.txt`).
+2. **Installation** : `deploy.txt` référence uniquement le **chemin local**
+   `packages\...` (comme `catalog.json` le fait déjà via `msiPath`), sans chemin réseau.
+
+`packages\` reste gitignored ; le catalogue (`catalog.json`) pointe en local.
+
+### Rôle de l'hôte (à trancher)
+
+`NRC063774` joue aujourd'hui le rôle de **serveur de fichiers partagé** pour le catalogue
+binaire Dispatch. Son éventuel rôle de **futur poste opérateur Phase 4** reste **à
+trancher** — si c'est le cas, le provisioning sera commun et doit être prévu dès maintenant
+plutôt que refait deux fois. En l'état, il est **distinct** du rôle de dispatch-01 (VM 107).
+
+### ACL / écriture (phase de validation — à sécuriser ensuite)
+
+- **Initialement** : partage ouvert en **`Everyone: Read`** (validation de la solution, y
+  compris depuis dispatch-01 qui est **hors domaine** en WORKGROUP et ne peut pas
+  s'authentifier avec un compte du domaine `ds.nrc.ca`).
+- **Sécurisation différée** (après validation avec dispatch-01) : restreindre l'écriture
+  aux contributeurs autorisés et documenter un processus (ne **jamais écraser** un MSI
+  existant ; toute mise à jour incrémente la version et met à jour `SHA256SUMS.txt` +
+  `catalog.json`). La sécurisation ne doit pas bloquer les flux (le blocage des flux est
+  un risque réel pour une cible hors domaine).
+- Un `cisco.msi` remplacé silencieusement casserait la garantie SHA256 de Phase 2 : d'où la
+  règle d'incrémentation de version.
+
+---
+
+## 9. Known Constraints Matrix
 
 | Constraint | Source | D-SIG impact | Mitigation | OBS ref |
 |---|---|---|---|---|
@@ -233,7 +299,7 @@ HTML reports in the same directory are gitignored.
 
 ---
 
-## 9. Security Posture
+## 10. Security Posture
 
 Dispatch does not introduce new attack surface. It uses:
 - Existing admin share access (`\\TARGET\C$`) — already available to domain admins
