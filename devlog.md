@@ -331,3 +331,144 @@ Prerequis restant avant un essai reel : identifier le poste operateur et la cibl
 confirmer les chemins et versions MSI approuves pour Cisco et Entrust, repeter la
 baseline de capacite au palier cible, puis valider explicitement le staging et
 l'execution `msiexec`. Entrust reste incomplet et ne doit pas etre presente comme pret.
+
+### Phase 4 - staging option B et cibles baseline 1 - 2026-09-04
+
+Le poste operateur provisoire est dispatch-01. Deux cibles Legacy Cisco ont ete
+identifiees : `NRC023496` et `NRC023437`. Leurs adresses IP ne sont pas inscrites dans
+le code versionne; les hostnames sont les identifiants canoniques.
+
+Le partage est accessible dans la session interactive actuelle via `Z:`, mappe hors
+domaine. L'UNC par hostname ne sera reteste qu'apres integration a `ds.nrc.ca`.
+L'architecture reste l'option B : `sync-packages.txt` valide le catalogue et chaque
+SHA-256 a la source, copie vers `packages\` local via un fichier temporaire, reverifie
+le hash, puis publie sans jamais ecraser une destination differente. `deploy.txt` ne
+lit jamais directement le partage.
+
+Le catalogue partage confirme Cisco Secure Client `5.1.1.42` et `5.1.2.42`. Aucun
+paquet Entrust n'est present : son MSI, sa version et son chemin restent non confirmes.
+La baseline 1 doit utiliser le meme `capability-probe.txt` sur chaque cible, via un
+chemin d'execution distant explicitement autorise. Aucun shell, binaire ou MSI n'a ete
+execute sur une cible au moment de cette mise a jour.
+
+Validation locale du staging : DryRun PASS avec 4/4 fichiers source controles, puis
+copie reelle vers `packages\` avec 4/4 SHA-256 reverifies. Un second passage a ignore
+les 4 fichiers identiques, confirmant l'idempotence et l'absence d'ecrasement. Les
+binaires locaux restent gitignored. Cisco utilise maintenant le chemin local confirme
+de `5.1.2.42`; le serveur UI ne remplace plus ce chemin par `C:\staged`.
+
+Preparation baseline 1 : les deux cibles repondent au reseau sur ICMP, SMB 445 et RPC
+135 lorsque les adresses fournies sont utilisees comme donnees d'execution. Les partages
+administratifs sont presents et sont devenus accessibles apres enregistrement temporaire
+des identifiants FST dans Windows Credential Manager. Depuis le palier hors domaine, les
+hostnames ne se resolvent pas et aucun PsExec approuve n'est installe. Le probe n'a donc
+pas encore ete execute a distance. `run-capability-baseline-remote.txt` a ete ajoute en
+DryRun par defaut; il conserve le hostname canonique et accepte une adresse de connexion
+uniquement comme variable d'execution transitoire hors domaine.
+
+La tentative de recuperer PsExec64 depuis la source Microsoft Sysinternals officielle a
+echoue avant creation du fichier : le PAC configure pointe vers
+`proxy.paz.nrc.gc.ca`, qui ne se resout pas a ce palier. Aucun binaire non verifie n'a
+ete utilise. Une copie Microsoft signee doit etre fournie par le relais puis controlee
+avec `Get-AuthenticodeSignature` avant la baseline distante.
+
+Le relais a ensuite fourni PsExec64 officiel. Validation locale : SHA-256
+`EDFAE1A69522F87B12C6DAC3225D930E4848832E3C551EE1E7D31736BF4525EF`, signature
+Authenticode `Valid`, signataire Microsoft Corporation. Le runner a stage uniquement
+`capability-probe.txt`, l'a execute sous SYSTEM et a rapatrie le JSON sur les deux
+cibles. Aucun installateur n'a ete execute.
+
+Baseline 1 commune : FullLanguage, IEX et HTTPListener fonctionnels, aucun nom connu
+Carbon Black detecte avec confiance limitee, winget non resolu sous SYSTEM. Difference
+observee : NRC023496 utilise le proxy WinHTTP `proxy.paz.nrc.gc.ca:8080` avec liste de
+contournement; NRC023437 rapporte un acces WinHTTP direct. Les JSON bruts sont dans
+`_work\baseline-1`; l'observation versionnable est
+`fixtures\legacy\capability-baseline-1.expected.json`.
+
+Le partage logiciel contient maintenant 13 fichiers hashes et quatre produits. Le
+staging a copie et reverifie les neuf ajouts, dont Entrust 11.0.1.42, `NRC.mst` et le
+pack langue francais. Entrust est lie a son MSI et au transform, mais garde le statut
+`staged-detection-pending`; un essai reel est bloque tant que le DisplayName et la
+DisplayVersion Uninstall ne sont pas observes. DryRun Entrust : PASS.
+
+### Correctif canal PsExec apres arret pilote - 2026-09-04
+
+Le premier appel reel sur NRC023437 avait ete construit ad hoc; aucun script versionne
+ne contenait cette commande. Le payload passe a `powershell.exe -Command` n'avait pas
+conserve ses guillemets externes lors de la reconstruction de ligne de commande par
+PsExec. L'affectation distante de `DISPATCH_ROOT` a donc ete analysee comme une commande
+et l'execution s'est arretee avant `deploy.txt` et `msiexec`.
+
+Le canal est maintenant formalise dans
+`scripts\endpoint-setup\run-deploy-remote.txt`. Il ajoute au parametre `-Command` des
+guillemets doubles litteraux autour du payload complet, tandis que les valeurs des
+variables d'environnement restent entre guillemets simples dans le payload. Aucun
+appel de methode .NET sur une chaine n'est utilise. Le mode par defaut
+`validate-command` ne charge jamais `deploy.txt`; le mode reel exige en plus une
+confirmation liee au hostname et a l'appId.
+
+Test inoffensif sur NRC023437 sous SYSTEM : PASS, code PsExec 0. Valeur attendue et
+observee identiques : `C:\support\fstinstall\dispatch`; aucun backslash perdu, aucune
+erreur de parsing, aucun fichier cree sur la cible, aucun `deploy.txt` ou `msiexec`
+execute. Resultat separe :
+`_work\pilot-NRC023437-stepC-fix-validation.json`. Le rapport d'echec original reste
+inchange. Aucune nouvelle tentative de l'etape C n'a ete effectuee.
+
+### Reprise pilote Cisco NRC023437 - 2026-09-04
+
+Apres nouvelle autorisation humaine explicite, le canal corrige a lance une seule fois
+`deploy.txt` sous SYSTEM. Le MSI pre-stage avait le SHA-256 attendu. Le registre apres
+execution contient `Cisco Secure Client - AnyConnect VPN ` version `5.1.2.42`, et le
+D-SIG porte `real_deployment=true`, methode `msiexec-direct`, score 95.
+
+Le cycle n'est toutefois pas declare complet : `Invoke-DispatchProcessWithTimeout` n'a
+pas conserve le code de sortie du processus MSI. Le journal contient `msiexec failed
+with exit code .` et le D-SIG `action_exit_code=null`, malgre la detection registre.
+La collecte post-install en lecture seule a ensuite ete tronquee dans la sortie PsExec
+avant les donnees services/profils. La version registre est donc confirmee, mais les
+services Cisco, les profils et le fonctionnement VPN ne le sont pas.
+
+Conformement a la regle d'echec, aucune nouvelle tentative, correction automatique,
+desinstallation ou restauration n'a ete effectuee. Les artefacts D-SIG/HTML ont ete
+rapatries sous `_work\pilot-NRC023437-real-20260904-172649`; le rapport structure est
+`_work\pilot-NRC023437-cycle-result-20260904.json`. Decision humaine requise avant toute
+commande cible supplementaire.
+
+### Correction instrumentation et verification D complete - 2026-09-04
+
+Diagnostic local confirme : apres `Start-Process -PassThru`, le `Wait-Process` separe
+attendait correctement, mais le processus termine n'etait plus retourne par
+`Get-Process` et l'objet initial gardait `ExitCode=$null` sous PowerShell 5.1. Le log
+etait emis apres l'affectation, mais cette affectation recevait deja la valeur nulle.
+La serialisation JSON etait correcte : elle exposait fidelement `null`.
+
+Correction dans `deploy.txt` : msiexec utilise une fonction dediee avec
+`Start-Process -Wait -PassThru`, puis lit `ExitCode` sur l'objet termine. Validation
+locale sans MSI : 0, 1641, 3010 et 1603 captures exactement. Le chemin winget conserve
+son timeout distinct. Le code MSI du deploiement deja effectue ne peut pas etre
+reconstruit retrospectivement et reste donc `null` dans son rapport historique.
+
+Le nouveau `verify-cisco-remote.txt` ne transporte plus le JSON sur stdout. Il ecrit
+le resultat dans `C:\support\fstinstall\verify-cisco-result.json`, attend le code 0 de
+PsExec, puis le rapatrie avec `Copy-Item`. Verification en lecture seule sur NRC023437 :
+Cisco Secure Client - AnyConnect VPN 5.1.2.42 present; service `csc_vpnagent` Running,
+StartMode Auto; repertoire de profils moderne present. Aucun profil VPN XML n'est
+installe; seul `AnyConnectProfile.xsd` est present. Aucun profil approuve n'avait ete
+defini ou inclus dans le cycle.
+
+Conclusion separee : le coeur Cisco 5.1.2.42 et son agent VPN sont confirmes sains.
+La disponibilite VPN bout en bout reste non confirmee faute de profil XML approuve et
+de test utilisateur. Aucun redeploiement, redemarrage de service, rollback ou acces a
+NRC023496. Rapport :
+`_work\pilot-NRC023437-instrumentation-and-state-closure.json`.
+
+Decision humaine finale : l'installation Cisco sur NRC023437 est acceptee comme
+reussie et le processus Dispatch Win32 est valide pour ce pilote. Le perimetre accepte
+est le client de base 5.1.2.42 avec `csc_vpnagent` Running/Auto. Le profil XML et la
+connexion VPN interactive n'etaient pas dans ce perimetre et ne sont pas presentes
+comme validees. L'anomalie historique `action_exit_code=null` reste visible; son
+correctif prospectif est valide localement sur 0, 1641, 3010 et 1603.
+
+Observation versionnable :
+`fixtures\legacy\NRC023437-cisco-pilot-result.expected.json`. Aucun nouveau
+deploiement n'est autorise implicitement par cette confirmation.

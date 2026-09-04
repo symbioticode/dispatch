@@ -1,0 +1,77 @@
+# DISPATCH remote deployment command channel
+# Operator-side .txt loaded through Get-Content -Raw | Invoke-Expression.
+# Default action validates PowerShell command quoting only; it does not invoke deploy.txt.
+#
+# Required environment variables:
+# DISPATCH_TARGET             Canonical target hostname.
+# DISPATCH_PSEXEC_PATH        Approved local PsExec64.exe path.
+# Optional environment variables:
+# DISPATCH_TARGET_CONNECTION  Runtime-only connection address while off-domain.
+# DISPATCH_REMOTE_ROOT        Defaults to C:\support\fstinstall\dispatch.
+# DISPATCH_REMOTE_ACTION      validate-command (default) or deploy.
+# DISPATCH_APP_ID             Required for deploy.
+# DISPATCH_REMOTE_DRY_RUN     Must be true or false for deploy.
+# DISPATCH_REMOTE_CONFIRMATION Required for real deploy: DEPLOY:<hostname>:<appId>
+
+$ErrorActionPreference = 'Stop'
+$target = $env:DISPATCH_TARGET
+$connectionTarget = if ($env:DISPATCH_TARGET_CONNECTION) { $env:DISPATCH_TARGET_CONNECTION } else { $target }
+$psexecPath = $env:DISPATCH_PSEXEC_PATH
+$remoteRoot = if ($env:DISPATCH_REMOTE_ROOT) { $env:DISPATCH_REMOTE_ROOT } else { 'C:\support\fstinstall\dispatch' }
+$action = if ($env:DISPATCH_REMOTE_ACTION) { $env:DISPATCH_REMOTE_ACTION } else { 'validate-command' }
+
+if ($target -notmatch '^[A-Za-z][A-Za-z0-9-]{1,62}$') { throw 'DISPATCH_TARGET must be a canonical hostname.' }
+if ($connectionTarget -notmatch '^([A-Za-z][A-Za-z0-9-]{1,62}|(?:\d{1,3}\.){3}\d{1,3})$') { throw 'Invalid DISPATCH_TARGET_CONNECTION.' }
+if (-not $psexecPath -or -not (Test-Path -LiteralPath $psexecPath -PathType Leaf)) { throw 'DISPATCH_PSEXEC_PATH must reference an approved PsExec executable.' }
+if ($remoteRoot -notmatch '^[A-Za-z]:\\[A-Za-z0-9 ._\\-]+$') { throw 'DISPATCH_REMOTE_ROOT contains unsupported characters.' }
+if ($action -notin @('validate-command','deploy')) { throw 'DISPATCH_REMOTE_ACTION must be validate-command or deploy.' }
+
+if ($action -eq 'validate-command') {
+    $payload = '$env:DISPATCH_ROOT=''' + $remoteRoot + ''';Write-Output (''DISPATCH_REMOTE_ROOT='' + $env:DISPATCH_ROOT)'
+} else {
+    $appId = $env:DISPATCH_APP_ID
+    if ($appId -notmatch '^[A-Za-z0-9_.-]{1,80}$') { throw 'Invalid DISPATCH_APP_ID.' }
+    if ($env:DISPATCH_REMOTE_DRY_RUN -notmatch '^(?i:true|false)$') { throw 'DISPATCH_REMOTE_DRY_RUN must be true or false.' }
+    if ($env:DISPATCH_REMOTE_DRY_RUN -eq 'false') {
+        $requiredConfirmation = 'DEPLOY:{0}:{1}' -f $target,$appId
+        if ($env:DISPATCH_REMOTE_CONFIRMATION -ne $requiredConfirmation) { throw 'Explicit real deployment confirmation is missing or does not match the target and app.' }
+    }
+    $deployPath = $remoteRoot + '\scripts\endpoint-setup\deploy.txt'
+    $payload = '$env:DISPATCH_ROOT=''' + $remoteRoot + ''';' +
+        '$env:DISPATCH_APP_ID=''' + $appId + ''';' +
+        '$env:DISPATCH_MACHINE=''' + $target + ''';' +
+        '$env:DISPATCH_DRY_RUN=''' + $env:DISPATCH_REMOTE_DRY_RUN + ''';' +
+        '$env:DISPATCH_OUTPUT_DIR=''C:\Windows\TEMP'';' +
+        'Get-Content -LiteralPath ''' + $deployPath + ''' -Raw -Encoding ASCII|Invoke-Expression'
+}
+
+# PsExec rebuilds the child command line. Literal outer double quotes must be part
+# of the -Command argument so that the complete payload survives both parsers.
+$quotedPayload = '"' + $payload + '"'
+$savedErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$output = @(& $psexecPath ('\\{0}' -f $connectionTarget) -accepteula -nobanner -s powershell.exe -NoProfile -NonInteractive -Command $quotedPayload 2>&1 | ForEach-Object { "$_" })
+$exitCode = $LASTEXITCODE
+$ErrorActionPreference = $savedErrorActionPreference
+
+if ($action -eq 'validate-command') {
+    $expected = 'DISPATCH_REMOTE_ROOT={0}' -f $remoteRoot
+    $observed = @($output | Where-Object { $_ -eq $expected })
+    if ($exitCode -ne 0 -or $observed.Count -ne 1) {
+        throw ('Remote command validation failed. Exit={0}; expected marker was not returned exactly. Output: {1}' -f $exitCode,($output -join ' | '))
+    }
+    [ordered]@{
+        schemaVersion = 1
+        action = 'validate-command'
+        machine = $target
+        executionContext = 'NT AUTHORITY\SYSTEM'
+        psexecExitCode = $exitCode
+        expectedRoot = $remoteRoot
+        observedRoot = $remoteRoot
+        exactMatch = $true
+        status = 'PASS'
+    } | ConvertTo-Json -Depth 4
+} else {
+    $output
+    if ($exitCode -ne 0) { throw ('Remote deployment command failed with exit code {0}.' -f $exitCode) }
+}

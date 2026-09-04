@@ -28,3 +28,45 @@
 - ISO disponible : `Windows11-23h2-2024-12-file1.iso`
 - Thin pool LVM à ~60% — warnings normaux, surveiller si nouveaux disques
 - Modèle d'exécution CB-safe : scripts PS en .txt, IEX uniquement
+
+## 2026-09-04 - Staging option B et preparation baseline 1
+
+### Realise
+
+- Ajout de `scripts/endpoint-setup/sync-packages.txt`, CB-safe et DryRun par defaut.
+- Validation du catalogue partage et des SHA-256 avant copie, puis apres copie locale.
+- Staging local de quatre fichiers dans `packages/`; second passage idempotent 4/4.
+- Cisco Secure Client `5.1.2.42` relie au chemin local versionne dans `catalog.json`.
+- Correction du serveur UI : `deploy.txt` resout maintenant le chemin MSI du catalogue.
+- Ajout de `scripts/lab-vm/run-capability-baseline-remote.txt` pour executer uniquement
+  le probe existant, avec hostname canonique et DryRun par defaut.
+
+### Baseline 1
+
+- Cibles identifiees : `NRC023496` et `NRC023437`.
+- ICMP, SMB 445 et RPC 135 joignables.
+- `C$` accessible apres authentification temporaire via Windows Credential Manager.
+- Hostnames non resolus hors domaine; connexion transitoire par donnees d'execution.
+- PsExec64 fourni par le relais, SHA-256 et signature Microsoft revalides localement.
+- Probe execute sous SYSTEM sur les deux cibles; JSON bruts rapatries et valides.
+- IEX et HTTPListener fonctionnels, FullLanguage, winget absent du contexte SYSTEM.
+- WinHTTP : proxy configure sur NRC023496, acces direct sur NRC023437.
+- Aucun MSI ni installateur execute sur une cible.
+
+### Prochaine etape
+
+Confirmer le DisplayName et la DisplayVersion Uninstall produits par Entrust avant de
+lever `staged-detection-pending`. Planifier ensuite un premier deploiement Cisco controle.
+
+## 2026-09-04 - Premier pilote Cisco confirme
+
+- Cible unique : `NRC023437`; Cisco Secure Client 5.1.2.42.
+- Registre Uninstall : version 5.1.2.42 confirmee.
+- Service reel : `csc_vpnagent`, Running, demarrage Auto.
+- D-SIG : 95, `real_deployment=true`, methode `msiexec-direct`.
+- Aucun profil VPN XML approuve n'etait inclus; connexion utilisateur non testee.
+- Le code MSI historique est reste nul. Cause PowerShell 5.1 corrigee prospectivement
+  avec `Start-Process -Wait -PassThru`; codes 0, 1641, 3010 et 1603 testes localement.
+- Verification distante non tronquee via JSON cible puis `Copy-Item` local.
+- Decision humaine : installation acceptee comme reussie et processus Win32 valide.
+- Aucun deploiement sur `NRC023496`; attendre une nouvelle instruction explicite.

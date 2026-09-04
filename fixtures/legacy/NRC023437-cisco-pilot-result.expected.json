@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "observationType": "confirmed_real_deployment",
+  "machine": "NRC023437",
+  "application": "cisco-secure-client",
+  "expectedVersion": "5.1.2.42",
+  "result": "SUCCESS_CONFIRMED_BY_HUMAN",
+  "observedState": {
+    "displayName": "Cisco Secure Client - AnyConnect VPN",
+    "displayVersion": "5.1.2.42",
+    "serviceName": "csc_vpnagent",
+    "serviceState": "Running",
+    "serviceStartMode": "Auto",
+    "vpnXmlProfiles": [],
+    "vpnConnectionTested": false
+  },
+  "instrumentation": {
+    "dsigScore": 95,
+    "realDeployment": true,
+    "method": "msiexec-direct",
+    "historicalMsiExitCode": null,
+    "historicalExitCodeRecoverable": false,
+    "exitCodeCaptureFixValidatedLocally": true,
+    "validatedExitCodes": [0, 1641, 3010, 1603]
+  },
+  "scope": {
+    "coreClientInstallation": "confirmed",
+    "vpnAgent": "confirmed_running_auto",
+    "vpnProfileDeployment": "not_in_scope_no_approved_xml_profile",
+    "interactiveVpnConnection": "not_tested_requires_user_credentials"
+  },
+  "humanDecision": "Cisco installation accepted as successful; the Dispatch Win32 deployment process is validated for this pilot.",
+  "limitations": [
+    "The original msiexec exit code was not captured and cannot be recovered retrospectively.",
+    "The instrumentation defect was corrected and tested locally after the deployment.",
+    "No second target deployment is represented by this observation."
+  ]
+}

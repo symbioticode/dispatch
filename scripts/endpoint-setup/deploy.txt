@@ -80,6 +80,19 @@ function Invoke-DispatchProcessWithTimeout {
     return [pscustomobject]@{ TimedOut = $false; ExitCode = $exitCode }
 }
 
+function Invoke-DispatchProcessAndCaptureExitCode {
+    param(
+        [string]$FilePath,
+        [string[]]$ArgumentList,
+        [string]$LogPath
+    )
+    # PowerShell 5.1 does not reliably populate ExitCode on the original process
+    # object after a separate Wait-Process call. -Wait -PassThru returns a process
+    # object whose ExitCode is populated, including MSI success codes 1641/3010.
+    $completedProcess = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $LogPath -RedirectStandardError ($LogPath + '.err')
+    return [pscustomobject]@{ TimedOut = $false; ExitCode = $completedProcess.ExitCode }
+}
+
 $script:LogLines = @()
 $started = Get-Date
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -97,9 +110,11 @@ $catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
 $app = @($catalog.apps | Where-Object { $_.id -eq $appId } | Select-Object -First 1)[0]
 if (-not $app) { throw "Unknown app id: $appId" }
 if (-not $app.win32) { throw "App is not declared win32: $appId" }
+if (-not $dryRun -and $app.status -ne 'staged-local') { throw "App is not approved for real deployment: $appId status=$($app.status)" }
 
 $expectedVersion = if ($env:DISPATCH_EXPECTED_VERSION) { $env:DISPATCH_EXPECTED_VERSION } else { $app.expectedVersion }
 $msiPath = if ($env:DISPATCH_MSI_PATH) { $env:DISPATCH_MSI_PATH } else { Join-Path $root $app.msiPath }
+$msiTransformPath = if ($app.msiTransformPath) { Join-Path $root $app.msiTransformPath } else { $null }
 $wingetId = $app.wingetId
 $displayPattern = $app.registryDisplayNamePattern
 $versionMatch = if ($app.versionMatch) { $app.versionMatch } else { 'exact' }
@@ -147,6 +162,7 @@ if ($alreadyCurrent) {
     $methodPath = if ($wingetAttempted) { 'fallback_after_winget' } else { 'direct_no_winget_id' }
     $methodUsed = if ($wingetAttempted) { 'dry-run-msiexec-fallback' } else { 'dry-run-msiexec-direct' }
     Add-DispatchLog 'DRYRUN' ("Would run msiexec against pre-staged path {0}" -f $msiPath)
+    if ($msiTransformPath) { Add-DispatchLog 'DRYRUN' ("Would use pre-staged MSI transform {0}" -f $msiTransformPath) }
 } else {
     $wingetSucceeded = $false
     if ($wingetId) {
@@ -171,9 +187,14 @@ if ($alreadyCurrent) {
     }
     if (-not $wingetSucceeded) {
         if (-not (Test-Path -LiteralPath $msiPath -PathType Leaf)) { throw "Pre-staged MSI not found: $msiPath" }
+        if ($msiTransformPath -and -not (Test-Path -LiteralPath $msiTransformPath -PathType Leaf)) { throw "Pre-staged MSI transform not found: $msiTransformPath" }
         Add-DispatchLog 'INFO' ("Installing pre-staged MSI: {0}" -f $msiPath)
         $msiArgs = @('/i',('"' + $msiPath + '"'),'/quiet','/norestart')
-        $msiResult = Invoke-DispatchProcessWithTimeout -FilePath 'msiexec.exe' -ArgumentList $msiArgs -TimeoutSeconds $timeoutSeconds -LogPath $processLog
+        if ($msiTransformPath) {
+            $msiArgs += ('TRANSFORMS="{0}"' -f $msiTransformPath)
+            Add-DispatchLog 'INFO' ("Using pre-staged MSI transform: {0}" -f $msiTransformPath)
+        }
+        $msiResult = Invoke-DispatchProcessAndCaptureExitCode -FilePath 'msiexec.exe' -ArgumentList $msiArgs -LogPath $processLog
         $timedOut = $msiResult.TimedOut
         $actionExitCode = $msiResult.ExitCode
         $methodPath = if ($wingetAttempted -or $wingetId) { 'fallback_after_winget' } else { 'direct_no_winget_id' }
@@ -239,6 +260,8 @@ $jsonLines = @(
     ('    "clm_active": {0},' -f ($(if ($ExecutionContext.SessionState.LanguageMode -eq 'ConstrainedLanguage') { 'true' } else { 'false' }))),
     '    "cb_blocked_methods": [],',
     ('    "dry_run": {0},' -f ($(if ($dryRun) { 'true' } else { 'false' }))),
+    ('    "real_deployment": {0},' -f ($(if ($dryRun) { 'false' } else { 'true' }))),
+    ('    "action_exit_code": {0},' -f ($(if ($null -eq $actionExitCode) { 'null' } else { "$actionExitCode" }))),
     ('    "before_version": "{0}",' -f (ConvertTo-DispatchJsonString $beforeVersion)),
     ('    "after_version": "{0}"' -f (ConvertTo-DispatchJsonString $afterVersion)),
     '  }',
