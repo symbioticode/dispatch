@@ -1,0 +1,58 @@
+# Dispatch Phase 0 MWE — HTTPListener local chargé via IEX
+# Démarrage : Get-Content .\server.txt -Raw | Invoke-Expression
+# Arrêt : Ctrl+C. Écoute uniquement sur localhost.
+
+$ErrorActionPreference = 'Stop'
+$port = if ($env:DISPATCH_PORT -match '^\d+$') { [int]$env:DISPATCH_PORT } else { 8080 }
+$maxRequests = if ($env:DISPATCH_MAX_REQUESTS -match '^\d+$') { [int]$env:DISPATCH_MAX_REQUESTS } else { 0 }
+$prefix = "http://localhost:$port/"
+$listener = [System.Net.HttpListener]::new()
+$listener.Prefixes.Add($prefix)
+$handled = 0
+
+function Send-DispatchResponse {
+    param(
+        [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)][int]$StatusCode,
+        [Parameter(Mandatory)][string]$ContentType,
+        [Parameter(Mandatory)][string]$Body
+    )
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
+    $Context.Response.StatusCode = $StatusCode
+    $Context.Response.ContentType = $ContentType
+    $Context.Response.ContentEncoding = [Text.Encoding]::UTF8
+    $Context.Response.ContentLength64 = $bytes.Length
+    $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    $Context.Response.OutputStream.Close()
+}
+
+try {
+    $listener.Start()
+    Write-Output "DISPATCH_LISTENING=$prefix"
+    while ($listener.IsListening -and (($maxRequests -eq 0) -or ($handled -lt $maxRequests))) {
+        $context = $listener.GetContext()
+        $handled++
+        $path = $context.Request.Url.AbsolutePath
+        if ($context.Request.HttpMethod -eq 'GET' -and $path -eq '/health') {
+            $body = [ordered]@{
+                status = 'ok'
+                service = 'dispatch'
+                phase = 0
+                host = $env:COMPUTERNAME
+                timestamp = (Get-Date).ToUniversalTime().ToString('o')
+            } | ConvertTo-Json -Compress
+            Send-DispatchResponse $context 200 'application/json; charset=utf-8' $body
+        } elseif ($context.Request.HttpMethod -eq 'GET' -and $path -eq '/') {
+            $body = '<!doctype html><html lang="en"><meta charset="utf-8"><title>Dispatch</title><body><main><h1>Dispatch</h1><p>Phase 0 HTTPListener is operational.</p></main></body></html>'
+            Send-DispatchResponse $context 200 'text/html; charset=utf-8' $body
+        } else {
+            $body = '{"error":"not_found"}'
+            Send-DispatchResponse $context 404 'application/json; charset=utf-8' $body
+        }
+    }
+} finally {
+    if ($listener.IsListening) { $listener.Stop() }
+    $listener.Close()
+    Write-Output "DISPATCH_STOPPED requests=$handled"
+}
+
