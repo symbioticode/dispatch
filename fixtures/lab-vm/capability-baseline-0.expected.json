@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "snapshotType": "documented_observation_not_pass_fail",
+  "_documentation": {
+    "baseline": "Tier 0 is dispatch-01 in WORKGROUP, before any domain policy is applied.",
+    "execution": "The probe ran interactively as the local opencode administrator, not SYSTEM.",
+    "cb": "No service or process matched the documented names. Confidence remains limited; this is not proof that no EDR exists and cannot be attributed solely to off-domain status.",
+    "iex": "Completion of this JSON proves this .txt ran through Get-Content -Raw and Invoke-Expression for this observation.",
+    "clm": "FullLanguage was observed; managed-domain CLM behavior remains unknown.",
+    "httpListener": "A random high localhost port was opened and closed successfully. The exact port is observation metadata, not an expectation.",
+    "winget": "winget resolved in the opencode WindowsApps profile. SYSTEM resolution was not tested because the probe did not run as SYSTEM.",
+    "msstore": "The configured msstore source returned an exact Calculator search with exit code 0; no package was downloaded or installed.",
+    "proxy": "HKCU reports ProxyEnable=1 but exposes neither AutoConfigURL nor ProxyServer; WinHTTP reports direct access. The separately supplied PAC hostname did not resolve and is not claimed as configured on this profile.",
+    "psexec": "Self-testing would not represent node-to-target reachability, so this capability is explicitly N/A.",
+    "appx": "The observed AppX context is the real local user NRC0\\opencode, not SYSTEM. No AppX installation was attempted."
+  },
+  "observation": {
+    "baseline": 0,
+    "host": "NRC0",
+    "startedAt": "2026-09-03T21:52:09.9213971Z",
+    "finishedAt": "2026-09-03T21:52:11.1245233Z",
+    "execution": {
+      "identity": "NRC0\\opencode",
+      "isSystem": false,
+      "languageMode": "FullLanguage"
+    },
+    "cb": {
+      "sensorPresent": false,
+      "detectionStatus": "not_detected_with_known_names",
+      "confidence": "limited",
+      "queriedNamePatterns": ["CbDefense", "CbProtection", "CarbonBlack", "Confer"],
+      "services": [],
+      "processes": [],
+      "iexTxtExecutes": true,
+      "proof": "JSON completed from capability-probe.txt loaded through Get-Content -Raw | Invoke-Expression"
+    },
+    "clm": {
+      "languageMode": "FullLanguage"
+    },
+    "httpListener": {
+      "loadsViaIex": true,
+      "prefix": "http://localhost:59720/",
+      "error": null
+    },
+    "winget": {
+      "present": true,
+      "path": "C:\\Users\\opencode.NRC0\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe",
+      "systemContextTested": false,
+      "systemContextNote": "Not tested; current context is NRC0\\opencode.",
+      "sourceListExitCode": 0,
+      "sourceList": [
+        "Name        Argument                                      Explicit",
+        "------------------------------------------------------------------",
+        "msstore     https://storeedgefd.dsx.mp.microsoft.com/v9.0 false",
+        "winget      https://cdn.winget.microsoft.com/cache        false",
+        "winget-font https://cdn.winget.microsoft.com/fonts        true"
+      ],
+      "msstorePresent": true,
+      "storeSourceReachable": true,
+      "storeProbeExitCode": 0,
+      "storeProbe": [
+        "Name               Id           Version",
+        "---------------------------------------",
+        "Windows Calculator 9WZDNCRFHVN5 Unknown"
+      ]
+    },
+    "network": {
+      "proxy": {
+        "autoConfigUrl": null,
+        "proxyEnabled": true,
+        "proxyServer": null,
+        "winHttp": [
+          "",
+          "Current WinHTTP proxy settings:",
+          "",
+          "    Direct access (no proxy server).",
+          ""
+        ],
+        "testedHost": null,
+        "testedPort": null,
+        "dnsAddresses": [],
+        "dnsError": null,
+        "tcpReachable": null
+      }
+    },
+    "psexec": {
+      "notApplicableHere": true,
+      "result": "N/A - to be tested node-to-target"
+    },
+    "appx": {
+      "addAppxPackageContext": "NRC0\\opencode",
+      "isSystem": false
+    }
+  }
+}
+

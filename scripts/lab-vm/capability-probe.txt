@@ -1,0 +1,148 @@
+# DISPATCH capability probe - baseline 0+
+# Run from the repository root:
+# Get-Content .\scripts\lab-vm\capability-probe.txt -Raw | Invoke-Expression
+
+$ErrorActionPreference = 'Continue'
+$startedAt = (Get-Date).ToUniversalTime().ToString('o')
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$isSystem = $identity -match '\\SYSTEM$'
+
+# Carbon Black product names vary by generation and policy. An empty result means
+# "not detected with these names", never a proof that no sensor exists.
+$cbPatterns = @('CbDefense', 'CbProtection', 'CarbonBlack', 'Confer')
+$cbServices = @(Get-Service -ErrorAction SilentlyContinue | Where-Object {
+    $name = $_.Name
+    $display = $_.DisplayName
+    @($cbPatterns | Where-Object { $name -like "*$_*" -or $display -like "*$_*" }).Count -gt 0
+} | ForEach-Object {
+    [ordered]@{ name = $_.Name; displayName = $_.DisplayName; status = $_.Status.ToString() }
+})
+$cbProcesses = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $name = $_.ProcessName
+    @($cbPatterns | Where-Object { $name -like "*$_*" }).Count -gt 0
+} | ForEach-Object ProcessName | Sort-Object -Unique)
+$cbDetected = ($cbServices.Count -gt 0) -or ($cbProcesses.Count -gt 0)
+
+$http = [ordered]@{ attempted = $true; success = $false; prefix = $null; error = $null }
+$listener = $null
+foreach ($attempt in 1..10) {
+    if ($http.success) { break }
+    $port = Get-Random -Minimum 49152 -Maximum 65535
+    $http.prefix = "http://localhost:$port/"
+    try {
+        $listener = New-Object System.Net.HttpListener
+        $listener.Prefixes.Add($http.prefix)
+        $listener.Start()
+        $http.success = [bool]$listener.IsListening
+        $http.error = $null
+    } catch {
+        $http.error = $_.Exception.Message
+    } finally {
+        if ($listener) {
+            try { if ($listener.IsListening) { $listener.Stop() }; $listener.Close() } catch {}
+        }
+        $listener = $null
+    }
+}
+
+$wingetCommand = Get-Command winget -ErrorAction SilentlyContinue
+$wingetSourceOutput = @()
+$wingetSourceExitCode = $null
+$storeProbeOutput = @()
+$storeProbeExitCode = $null
+if ($wingetCommand) {
+    $wingetSourceOutput = @(& winget source list --disable-interactivity 2>&1 | ForEach-Object { "$_" })
+    $wingetSourceExitCode = $LASTEXITCODE
+    $storeProbeOutput = @(& winget search --id 9WZDNCRFHVN5 --source msstore --exact --accept-source-agreements --disable-interactivity 2>&1 | ForEach-Object { "$_" })
+    $storeProbeExitCode = $LASTEXITCODE
+}
+$msstorePresent = [bool](@($wingetSourceOutput | Where-Object { $_ -match '(?i)msstore' }).Count)
+
+$internetSettings = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+$autoConfigUrl = $internetSettings.AutoConfigURL
+$proxyHost = $null
+$proxyPort = $null
+if ($autoConfigUrl -match '^https?://([^/:]+)(?::(\d+))?') {
+    $proxyHost = $Matches[1]
+    $proxyPort = if ($Matches[2]) { [int]$Matches[2] } elseif ($autoConfigUrl -match '^https://') { 443 } else { 80 }
+}
+$dnsAddresses = @()
+$dnsError = $null
+$tcpReachable = $null
+if ($proxyHost) {
+    try {
+        $dnsAddresses = @(Resolve-DnsName -Name $proxyHost -Type A -ErrorAction Stop | Where-Object IPAddress | ForEach-Object IPAddress)
+    } catch {
+        $dnsError = $_.Exception.Message
+    }
+    if ($dnsAddresses.Count -gt 0) {
+        $tcpReachable = [bool](Test-NetConnection -ComputerName $proxyHost -Port $proxyPort -InformationLevel Quiet -WarningAction SilentlyContinue)
+    }
+}
+$winHttpOutput = @(& netsh winhttp show proxy 2>&1 | ForEach-Object { "$_" })
+
+$finishedAt = (Get-Date).ToUniversalTime().ToString('o')
+$result = [ordered]@{
+    schemaVersion = 1
+    baseline = 0
+    host = $env:COMPUTERNAME
+    startedAt = $startedAt
+    finishedAt = $finishedAt
+    execution = [ordered]@{
+        identity = $identity
+        isSystem = [bool]$isSystem
+        languageMode = $ExecutionContext.SessionState.LanguageMode.ToString()
+    }
+    cb = [ordered]@{
+        sensorPresent = [bool]$cbDetected
+        detectionStatus = if ($cbDetected) { 'detected' } else { 'not_detected_with_known_names' }
+        confidence = if ($cbDetected) { 'observed' } else { 'limited' }
+        queriedNamePatterns = $cbPatterns
+        services = $cbServices
+        processes = $cbProcesses
+        iexTxtExecutes = $true
+        proof = 'JSON completed from capability-probe.txt loaded through Get-Content -Raw | Invoke-Expression'
+    }
+    clm = [ordered]@{ languageMode = $ExecutionContext.SessionState.LanguageMode.ToString() }
+    httpListener = [ordered]@{
+        loadsViaIex = [bool]$http.success
+        prefix = $http.prefix
+        error = $http.error
+    }
+    winget = [ordered]@{
+        present = [bool]$wingetCommand
+        path = if ($wingetCommand) { $wingetCommand.Source } else { $null }
+        systemContextTested = [bool]$isSystem
+        systemContextNote = if ($isSystem) { 'Probe executed as SYSTEM.' } else { "Not tested; current context is $identity." }
+        sourceListExitCode = $wingetSourceExitCode
+        sourceList = $wingetSourceOutput
+        msstorePresent = $msstorePresent
+        storeSourceReachable = if ($wingetCommand) { $storeProbeExitCode -eq 0 } else { $false }
+        storeProbeExitCode = $storeProbeExitCode
+        storeProbe = $storeProbeOutput
+    }
+    network = [ordered]@{
+        proxy = [ordered]@{
+            autoConfigUrl = $autoConfigUrl
+            proxyEnabled = [bool]$internetSettings.ProxyEnable
+            proxyServer = $internetSettings.ProxyServer
+            winHttp = $winHttpOutput
+            testedHost = $proxyHost
+            testedPort = $proxyPort
+            dnsAddresses = $dnsAddresses
+            dnsError = $dnsError
+            tcpReachable = $tcpReachable
+        }
+    }
+    psexec = [ordered]@{
+        notApplicableHere = $true
+        result = 'N/A - to be tested node-to-target'
+    }
+    appx = [ordered]@{
+        addAppxPackageContext = $identity
+        isSystem = [bool]$isSystem
+    }
+}
+
+$result | ConvertTo-Json -Depth 10
+
