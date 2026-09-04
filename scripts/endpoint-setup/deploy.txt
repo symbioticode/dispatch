@@ -9,7 +9,9 @@ $ErrorActionPreference = 'Stop'
 
 function Add-DispatchLog {
     param([string]$Level, [string]$Message)
-    $script:LogLines += ('{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message)
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    $script:LogLines += $line
+    Write-Output $line
 }
 
 function ConvertTo-DispatchJsonString {
@@ -127,33 +129,41 @@ $alreadyCurrent = $before -and (Test-DispatchVersion -Observed $beforeVersion -E
 $methodUsed = 'none'
 $actionExitCode = 0
 $timedOut = $false
+$wingetAttempted = $false
+$wingetOutcome = if ($wingetId) { 'not_started' } else { 'not_configured' }
+$methodPath = 'none'
 
 if ($alreadyCurrent) {
     Add-DispatchLog 'OK' ("Already current: {0} {1}" -f $before.DisplayName,$beforeVersion)
 } elseif ($dryRun) {
     if ($wingetId) {
+        $wingetAttempted = $true
+        $wingetOutcome = 'dry_run_would_attempt'
         $methodUsed = 'dry-run-winget'
         Add-DispatchLog 'DRYRUN' ("Would try winget id {0} with timeout {1}s" -f $wingetId,$timeoutSeconds)
     } else {
         Add-DispatchLog 'INFO' 'winget skipped: no confirmed package id.'
     }
-    $methodUsed = 'dry-run-msiexec'
+    $methodPath = if ($wingetAttempted) { 'fallback_after_winget' } else { 'direct_no_winget_id' }
+    $methodUsed = if ($wingetAttempted) { 'dry-run-msiexec-fallback' } else { 'dry-run-msiexec-direct' }
     Add-DispatchLog 'DRYRUN' ("Would run msiexec against pre-staged path {0}" -f $msiPath)
 } else {
     $wingetSucceeded = $false
     if ($wingetId) {
         $wingetCommand = Get-Command winget -ErrorAction SilentlyContinue
         if ($wingetCommand) {
+            $wingetAttempted = $true
             Add-DispatchLog 'INFO' ("Trying winget id {0}" -f $wingetId)
             $wingetArgs = @('install','--id',$wingetId,'--exact','--silent','--accept-package-agreements','--accept-source-agreements','--disable-interactivity')
             $wingetResult = Invoke-DispatchProcessWithTimeout -FilePath $wingetCommand.Source -ArgumentList $wingetArgs -TimeoutSeconds $timeoutSeconds -LogPath $processLog
             $timedOut = $wingetResult.TimedOut
             $actionExitCode = $wingetResult.ExitCode
             $wingetSucceeded = (-not $timedOut) -and ($actionExitCode -eq 0)
-            if ($wingetSucceeded) { $methodUsed = 'winget'; Add-DispatchLog 'OK' 'winget returned exit code 0.' }
-            elseif ($timedOut) { Add-DispatchLog 'WARN' 'winget timed out; falling back to pre-staged MSI.' }
-            else { Add-DispatchLog 'WARN' ("winget failed with exit code {0}; falling back to pre-staged MSI." -f $actionExitCode) }
+            if ($wingetSucceeded) { $wingetOutcome = 'success'; $methodUsed = 'winget'; $methodPath = 'winget'; Add-DispatchLog 'OK' 'winget returned exit code 0.' }
+            elseif ($timedOut) { $wingetOutcome = 'timeout'; Add-DispatchLog 'WARN' 'winget timed out; falling back to pre-staged MSI.' }
+            else { $wingetOutcome = 'failed'; Add-DispatchLog 'WARN' ("winget failed with exit code {0}; falling back to pre-staged MSI." -f $actionExitCode) }
         } else {
+            $wingetOutcome = 'command_unavailable'
             Add-DispatchLog 'WARN' 'winget is not resolved; falling back to pre-staged MSI.'
         }
     } else {
@@ -166,7 +176,8 @@ if ($alreadyCurrent) {
         $msiResult = Invoke-DispatchProcessWithTimeout -FilePath 'msiexec.exe' -ArgumentList $msiArgs -TimeoutSeconds $timeoutSeconds -LogPath $processLog
         $timedOut = $msiResult.TimedOut
         $actionExitCode = $msiResult.ExitCode
-        $methodUsed = 'msiexec'
+        $methodPath = if ($wingetAttempted -or $wingetId) { 'fallback_after_winget' } else { 'direct_no_winget_id' }
+        $methodUsed = if ($methodPath -eq 'direct_no_winget_id') { 'msiexec-direct' } else { 'msiexec-fallback' }
         if ($timedOut) { Add-DispatchLog 'ERROR' 'msiexec timed out.' }
         elseif ($actionExitCode -in @(0,1641,3010)) { Add-DispatchLog 'OK' ("msiexec accepted exit code {0}." -f $actionExitCode) }
         else { Add-DispatchLog 'ERROR' ("msiexec failed with exit code {0}." -f $actionExitCode) }
@@ -196,6 +207,7 @@ $label = if ($score -ge 85) { 'EXCELLENT' } elseif ($score -ge 60) { 'GOOD' } el
 $flags = @('WIN32_COVERAGE_TODO')
 if ($dryRun) { $flags += 'DRY_RUN' }
 if ($timedOut) { $flags += 'METHOD_TIMEOUT' }
+if (-not $wingetId) { $flags += 'WINGET_NOT_CONFIGURED' }
 $flagJson = @($flags | ForEach-Object { '"' + (ConvertTo-DispatchJsonString $_) + '"' }) -join ','
 
 $jsonLines = @(
@@ -219,6 +231,9 @@ $jsonLines = @(
     ('  "flags": [{0}],' -f $flagJson),
     '  "meta": {',
     ('    "method_used": "{0}",' -f (ConvertTo-DispatchJsonString $methodUsed)),
+    ('    "method_path": "{0}",' -f (ConvertTo-DispatchJsonString $methodPath)),
+    ('    "winget_attempted": {0},' -f ($(if ($wingetAttempted) { 'true' } else { 'false' }))),
+    ('    "winget_outcome": "{0}",' -f (ConvertTo-DispatchJsonString $wingetOutcome)),
     '    "last_known_good_method": "unknown",',
     ('    "execution_context": "{0}",' -f (ConvertTo-DispatchJsonString $identity)),
     ('    "clm_active": {0},' -f ($(if ($ExecutionContext.SessionState.LanguageMode -eq 'ConstrainedLanguage') { 'true' } else { 'false' }))),
