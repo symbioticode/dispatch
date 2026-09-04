@@ -23,7 +23,7 @@
 3. Valider pipeline IEX / HTTPListener depuis cette VM
 
 ### Contexte technique
-- Proxmox : `132.246.106.252` (root, clé netpulse)
+- Proxmox : alias canonique `proxmox-dispatch` (root, clé netpulse)
 - VMs intouchables : 100, 101, 102
 - ISO disponible : `Windows11-23h2-2024-12-file1.iso`
 - Thin pool LVM à ~60% — warnings normaux, surveiller si nouveaux disques

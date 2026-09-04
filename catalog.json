@@ -6,26 +6,27 @@
       "name": "Cisco Secure Client",
       "win32": true,
       "registryDisplayNamePattern": "Cisco Secure Client|Cisco AnyConnect Secure Mobility Client",
-      "expectedVersion": "5.1.",
-      "versionMatch": "prefix",
+      "expectedVersion": "5.1.2.42",
+      "versionMatch": "exact",
       "wingetId": null,
-      "msiPath": "packages\\CiscoSecureClient\\CiscoSecureClient.msi",
+      "msiPath": "packages\\cisco-secure-client\\5.1.2.42\\cisco-secure-client-win-5.1.2.42-core-vpn-predeploy-k9.msi",
       "methodChain": ["msiexec"],
-      "status": "staging-required",
-      "todo": "Confirm the approved internal MSI source, filename and exact 5.1.x release. The former public whiteex3/cisco source is retired and must not be used. Profile XML staging and SHA256 comparison remain a separate Cisco-specific increment after approved profile files are supplied. winget searches for Cisco Secure Client and Cisco AnyConnect returned no package on 2026-09-03."
+      "status": "staged-local",
+      "todo": "Approved internal staging catalog confirms release 5.1.2.42 and its SHA256. The former public whiteex3/cisco source is retired and must not be used. Profile XML staging and SHA256 comparison remain a separate Cisco-specific increment after approved profile files are supplied. winget searches for Cisco Secure Client and Cisco AnyConnect returned no package on 2026-09-03."
     },
     {
       "id": "entrust-certificate-identity",
-      "name": "Entrust Certificate Identity",
+      "name": "Entrust Certificate Agent (Windows)",
       "win32": true,
-      "registryDisplayNamePattern": "^Entrust Certificate Identity",
-      "expectedVersion": null,
+      "registryDisplayNamePattern": "^Entrust Certificate Agent",
+      "expectedVersion": "11.0.1.42",
       "versionMatch": "exact",
       "wingetId": null,
-      "msiPath": "packages\\EntrustCertificateIdentity\\EntrustCertificateIdentity.msi",
+      "msiPath": "packages\\entrust\\11.0.1.42\\ecawin64.msi",
+      "msiTransformPath": "packages\\entrust\\11.0.1.42\\NRC.mst",
       "methodChain": ["msiexec"],
-      "status": "placeholder",
-      "todo": "Confirm the product display name, approved MSI filename, silent-install behavior and expected version. winget search returned no package on 2026-09-03."
+      "status": "staged-detection-pending",
+      "todo": "The NRC package, version, MSI and required NRC.mst transform are confirmed. Before real deployment, confirm the exact Uninstall DisplayName and DisplayVersion written by the MSI; the current display-name pattern follows the package catalog name but has not been observed on a target. The French language MSI is staged but is not yet part of the generic install flow. winget search returned no package on 2026-09-03."
     }
   ]
 }

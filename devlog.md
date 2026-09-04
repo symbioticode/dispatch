@@ -31,7 +31,7 @@ Résultats :
 
 - Identité : `nrc0\opencode` sur `NRC0`.
 - Appartenance : `WORKGROUP`, `PartOfDomain=False`.
-- Réseau : `132.246.109.233/24`, passerelle `132.246.109.1`.
+- Réseau : hote canonique `dispatch-01`; adresse et passerelle conservees hors documentation versionnee.
 - Git : absent de la commande `PATH`.
 - Node.js : `v24.19.0`; npm : `11.17.0`; Codex CLI : `0.153.0`.
 - Client OpenSSH : `OpenSSH_for_Windows_10.0p2`; winget : `v1.29.290`.
@@ -472,3 +472,24 @@ correctif prospectif est valide localement sur 0, 1641, 3010 et 1603.
 Observation versionnable :
 `fixtures\legacy\NRC023437-cisco-pilot-result.expected.json`. Aucun nouveau
 deploiement n'est autorise implicitement par cette confirmation.
+
+### Ecart GitLab/GitHub avant publication Phase 5 - 2026-09-04
+
+GitHub `symbioticode/dispatch` est a `3a7a051`. Aucun nouveau push GitHub n'est
+effectue dans cette session. Une lecture GitLab non interactive sans secret n'a pas
+retourne de HEAD; l'etat est donc etabli depuis la derniere confirmation inbound.
+Cette preuve donne GitLab HEAD `497dcda` apres `a187c2a` pour Phase 3 et la mise a jour
+ARCH. Les hashes GitLab et GitHub ne sont pas directement comparables, car le relais
+recree les commits en appliquant les paquets.
+
+Ecart fonctionnel minimal confirme : GitLab ne dispose pas encore de la confirmation
+d'integration de `29b0ee3` (staging option B et baseline 1) ni de `3a7a051` (pilote
+Cisco reel et correctifs d'instrumentation). Inversement, GitLab contient la mise a
+jour ARCH `497dcda`, absente de l'historique GitHub local. Une demande de comparaison
+HEAD/log a ete deposee dans outbound pour obtenir l'etat GitLab live avant toute
+nouvelle synchronisation GitHub.
+
+Le paquet consolide `phase4_phase5_complete` couvre tous les fichiers versionnables
+des phases 4 et 5. Les JSON bruts cibles restent sous `_work`; seules les fixtures de
+synthese non sensibles sont proposees au commit. Aucun MSI, MST, EXE, secret ou IP de
+connexion n'est inclus.

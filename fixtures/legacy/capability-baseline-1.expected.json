@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "snapshotType": "documented_observation_not_pass_fail",
+  "tier": 1,
+  "environment": "ds.nrc.ca Legacy targets reached from off-domain dispatch-01",
+  "date": "2026-09-04",
+  "targets": ["NRC023496", "NRC023437"],
+  "sharedObservation": {
+    "executionIdentity": "NT AUTHORITY\\SYSTEM",
+    "languageMode": "FullLanguage",
+    "iexTxtExecutes": true,
+    "httpListenerLoadsViaIex": true,
+    "carbonBlackDetectionStatus": "not_detected_with_known_names",
+    "carbonBlackConfidence": "limited",
+    "wingetPresentInSystemContext": false,
+    "msstorePresentInSystemContext": false
+  },
+  "differences": {
+    "NRC023496": {
+      "winHttp": "proxy.paz.nrc.gc.ca:8080 with bypass list"
+    },
+    "NRC023437": {
+      "winHttp": "direct access"
+    }
+  },
+  "transport": {
+    "adminShareAccessible": true,
+    "psexecRemoteExecution": true,
+    "canonicalTargetNamesUsedForResults": true,
+    "runtimeConnectionOverrideRequiredOffDomain": true
+  },
+  "limitations": [
+    "No application installer was executed.",
+    "No known Carbon Black service or process was detected; this does not prove that no EDR is installed.",
+    "winget absence was observed under SYSTEM only and does not prove absence in an interactive user profile.",
+    "The unchanged capability probe emits baseline=0 and psexec.notApplicableHere=true internally; tier and transport evidence are supplied by the remote runner and this wrapper."
+  ]
+}

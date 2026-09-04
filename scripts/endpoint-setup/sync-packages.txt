@@ -1,0 +1,130 @@
+# DISPATCH package staging - option B
+# Run from the repository root:
+# Get-Content .\scripts\endpoint-setup\sync-packages.txt -Raw -Encoding ASCII | Invoke-Expression
+#
+# Inputs (environment variables):
+# DISPATCH_PACKAGE_SOURCE     UNC package catalog root. Defaults to the approved hostname.
+# DISPATCH_PACKAGE_DESTINATION Local immutable package cache. Defaults to .\packages.
+# DISPATCH_PACKAGE_DRY_RUN    true by default. Set false to copy verified files.
+
+$ErrorActionPreference = 'Stop'
+
+function Add-SyncLog {
+    param([string]$Level,[string]$Message)
+    Write-Output ('{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$Level,$Message)
+}
+
+function Get-SafeRelativePath {
+    param([string]$Path)
+    if (-not $Path) { throw 'Empty package path in SHA256SUMS.txt.' }
+    $normalized = $Path -replace '/','\'
+    if ($normalized -match '^[\\/]' -or $normalized -match '^[A-Za-z]:' -or $normalized -match '(^|\\)\.\.($|\\)') {
+        throw ('Unsafe package path: {0}' -f $Path)
+    }
+    return $normalized
+}
+
+function Get-BooleanSetting {
+    param([string]$Value,[bool]$Default)
+    if (-not $Value) { return $Default }
+    if ($Value -match '^(?i:true|1|yes)$') { return $true }
+    if ($Value -match '^(?i:false|0|no)$') { return $false }
+    throw ('Invalid boolean setting: {0}' -f $Value)
+}
+
+$root = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
+$sourceRoot = if ($env:DISPATCH_PACKAGE_SOURCE) { $env:DISPATCH_PACKAGE_SOURCE } else { '\\NRC063774.ds.nrc.ca\NRC-Software' }
+$destinationRoot = if ($env:DISPATCH_PACKAGE_DESTINATION) { $env:DISPATCH_PACKAGE_DESTINATION } else { Join-Path $root 'packages' }
+$dryRun = Get-BooleanSetting -Value $env:DISPATCH_PACKAGE_DRY_RUN -Default $true
+$checksumPath = Join-Path $sourceRoot 'SHA256SUMS.txt'
+$catalogPath = Join-Path $sourceRoot 'catalog.json'
+
+Add-SyncLog 'INFO' ('Execution context: {0}' -f [Security.Principal.WindowsIdentity]::GetCurrent().Name)
+Add-SyncLog 'INFO' ('Source: {0}' -f $sourceRoot)
+Add-SyncLog 'INFO' ('Destination: {0}' -f $destinationRoot)
+Add-SyncLog 'INFO' ('DryRun: {0}' -f $dryRun)
+
+if (-not (Test-Path -LiteralPath $sourceRoot -PathType Container)) { throw ('Package source is not accessible: {0}' -f $sourceRoot) }
+if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) { throw ('Missing checksum manifest: {0}' -f $checksumPath) }
+if (-not (Test-Path -LiteralPath $catalogPath -PathType Leaf)) { throw ('Missing package catalog: {0}' -f $catalogPath) }
+
+$catalog = Get-Content -LiteralPath $catalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$catalogFiles = @($catalog.packages | ForEach-Object { $_.versions } | ForEach-Object { $_.file -replace '/','\' })
+$manifest = @()
+foreach ($line in @(Get-Content -LiteralPath $checksumPath -Encoding ASCII)) {
+    if (-not $line -or $line -match '^\s*#') { continue }
+    if ($line -notmatch '^([A-Fa-f0-9]{64})\s+(.+)$') { throw ('Invalid checksum line: {0}' -f $line) }
+    $relativePath = Get-SafeRelativePath -Path $Matches[2]
+    $manifest += [pscustomobject]@{ ExpectedHash = $Matches[1]; RelativePath = $relativePath }
+}
+if ($manifest.Count -eq 0) { throw 'Checksum manifest contains no packages.' }
+
+foreach ($catalogFile in $catalogFiles) {
+    if (-not @($manifest | Where-Object RelativePath -eq $catalogFile).Count) {
+        throw ('Catalog file has no SHA256 entry: {0}' -f $catalogFile)
+    }
+}
+# The checksum manifest may contain required support files such as transforms,
+# language packs and license notices that are not primary catalog launch files.
+# Every catalog launch file must be hashed, but hashed support files are also staged.
+
+$verified = 0
+$copied = 0
+$skipped = 0
+foreach ($entry in $manifest) {
+    $sourcePath = Join-Path $sourceRoot $entry.RelativePath
+    $destinationPath = Join-Path $destinationRoot $entry.RelativePath
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) { throw ('Missing source package: {0}' -f $entry.RelativePath) }
+    $sourceHash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+    if ($sourceHash -ne $entry.ExpectedHash) { throw ('Source SHA256 mismatch: {0}' -f $entry.RelativePath) }
+    $verified++
+
+    if (Test-Path -LiteralPath $destinationPath -PathType Leaf) {
+        $destinationHash = (Get-FileHash -LiteralPath $destinationPath -Algorithm SHA256).Hash
+        if ($destinationHash -ne $entry.ExpectedHash) { throw ('Immutable destination conflict: {0}' -f $entry.RelativePath) }
+        Add-SyncLog 'SKIP' ('Already staged and verified: {0}' -f $entry.RelativePath)
+        $skipped++
+        continue
+    }
+
+    if ($dryRun) {
+        Add-SyncLog 'DRYRUN' ('Would stage verified package: {0}' -f $entry.RelativePath)
+        continue
+    }
+
+    $destinationDirectory = Split-Path -Parent $destinationPath
+    New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
+    $temporaryPath = $destinationPath + '.dispatch-part'
+    if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath -Force }
+    try {
+        Copy-Item -LiteralPath $sourcePath -Destination $temporaryPath
+        $temporaryHash = (Get-FileHash -LiteralPath $temporaryPath -Algorithm SHA256).Hash
+        if ($temporaryHash -ne $entry.ExpectedHash) { throw ('Staged SHA256 mismatch: {0}' -f $entry.RelativePath) }
+        Move-Item -LiteralPath $temporaryPath -Destination $destinationPath
+        $copied++
+        Add-SyncLog 'OK' ('Staged and verified: {0}' -f $entry.RelativePath)
+    } finally {
+        if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath -Force }
+    }
+}
+
+$localCatalog = Join-Path $destinationRoot 'catalog.json'
+$localChecksums = Join-Path $destinationRoot 'SHA256SUMS.txt'
+if (-not $dryRun) {
+    Copy-Item -LiteralPath $catalogPath -Destination $localCatalog -Force
+    Copy-Item -LiteralPath $checksumPath -Destination $localChecksums -Force
+}
+
+$result = [ordered]@{
+    schemaVersion = 1
+    source = $sourceRoot
+    destination = $destinationRoot
+    dryRun = [bool]$dryRun
+    catalogPackages = @($catalog.packages).Count
+    manifestFiles = $manifest.Count
+    verifiedSourceFiles = $verified
+    copiedFiles = $copied
+    skippedFiles = $skipped
+    status = 'success'
+}
+$result | ConvertTo-Json -Depth 4
