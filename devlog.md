@@ -493,3 +493,131 @@ Le paquet consolide `phase4_phase5_complete` couvre tous les fichiers versionnab
 des phases 4 et 5. Les JSON bruts cibles restent sous `_work`; seules les fixtures de
 synthese non sensibles sont proposees au commit. Aucun MSI, MST, EXE, secret ou IP de
 connexion n'est inclus.
+
+### Pont UI vers canal distant - Tache 1 - 2026-09-04
+
+`server.txt` distingue maintenant trois types de jobs : `local-deploy`,
+`remote-channel-validation` et `remote-deploy`. `DRYRUN-LOCAL` ou le hostname local
+conservent le chemin direct vers `deploy.txt`; tout autre hostname canonique passe par
+`run-deploy-remote.txt`. Une execution distante reelle exige en plus la confirmation
+exacte `DEPLOY:<hostname>:<appId>` au niveau de l'API.
+
+Les deux garde-fous distants restent independants. Le bouton de validation utilise
+`validate-command` et ne charge pas `deploy.txt`. Le bouton Deploy avec DryRun transmet
+ensuite `DISPATCH_REMOTE_DRY_RUN=true`; le runner stage les fichiers valides puis lance
+la logique applicative sous SYSTEM sans executer l'installateur. Le runner ne rapatrie
+que les rapports crees apres le debut du job, afin d'eviter d'associer un ancien D-SIG.
+
+Validation sur la seule cible `NRC023496` : canal PASS avec marqueur
+`DISPATCH_CHANNEL_RESULT=PASS`, puis DryRun applicatif PASS via POST `/deploy`, type
+`remote-deploy`, D-SIG 95, `real_deployment=false`, methode
+`dry-run-msiexec-direct`, `winget_attempted=false`. Aucun `msiexec` ni autre action
+d'installation n'a ete execute. Le detail brut contenant l'adresse de connexion reste
+local sous `_work`; la synthese versionnable est
+`fixtures\legacy\NRC023496-ui-remote-bridge.expected.json`.
+
+Arret volontaire avant la Tache 2, et donc avant son etape A. Aucune operation sur
+`NRC023437`, aucun commit et aucun push.
+
+### Pilote NRC023496 - Etape A - 2026-09-04
+
+Apres autorisation humaine explicite, releve prealable en lecture seule sous SYSTEM.
+Les vues Uninstall HKLM 64 bits et WOW6432Node ne contiennent aucune entree dont le
+DisplayName correspond a Cisco Secure Client ou Cisco AnyConnect. Aucun service parmi
+`vpnagent`, `csc_vpnagent`, `acwebsecagent`, `csc_iseagent`, ni aucun service dont le
+nom affiche ou le chemin correspond a Cisco Secure Client/AnyConnect, n'a ete trouve.
+
+Conclusion limitee aux criteres observes : Cisco Secure Client est considere absent
+avant action. Aucun staging, MSI, changement applicatif ou acces a `NRC023437`.
+Releve versionnable :
+`fixtures\legacy\NRC023496-cisco-preinstall-20260904T221240Z.json`.
+
+Arret obligatoire apres l'etape A. L'etape B, DryRun cible declenche depuis l'UI,
+attend une nouvelle confirmation humaine explicite.
+
+### Pilote NRC023496 - Etape B - 2026-09-04
+
+Apres confirmation humaine, DryRun cible lance par le chemin complet UI POST
+`/deploy` vers `run-deploy-remote.txt`, puis `deploy.txt` sous SYSTEM. Job de type
+`remote-deploy` termine PASS. Le D-SIG donne 95, `dry_run=true`,
+`real_deployment=false`, aucune version avant action et version attendue simulee
+`5.1.2.42` apres decision.
+
+Le chemin de decision concorde avec l'etape A : winget non tente car aucun ID confirme
+(`winget_outcome=not_configured`), methode `dry-run-msiexec-direct`, chemin
+`direct_no_winget_id`. Aucun installateur n'a ete execute. Synthese versionnable :
+`fixtures\legacy\NRC023496-cisco-stepB-dryrun-20260904T221558Z.json`.
+
+Arret obligatoire avant l'etape C. Le deploiement reel exige maintenant une
+autorisation humaine recente et sans ambiguite visant explicitement `NRC023496`.
+
+### Pilote NRC023496 - Etape C - 2026-09-04
+
+Autorisation humaine explicite recue pour le deploiement reel. Une seule requete UI
+POST `/deploy` a lance la chaine distante sur `NRC023496`, application Cisco Secure
+Client 5.1.2.42, avec `dry_run=false` et confirmation cible/application exacte.
+
+Resultat brut : job `remote-deploy` success, methode `msiexec-direct`, winget non
+tente, code de sortie MSI reel `0`. La verification registre integree a `deploy.txt`
+observe la version `5.1.2.42` apres action. D-SIG 95 avec
+`real_deployment=true`. Le JSON D-SIG et le rapport HTML ont ete rapatries localement
+dans `_work\pilot-NRC023496-stepC-real-20260904-181746\output`.
+
+Aucune seconde tentative ni correction automatique. Synthese versionnable :
+`fixtures\legacy\NRC023496-cisco-stepC-real-20260904T221801Z.json`.
+Arret obligatoire avant l'etape D; services et profils restent a verifier en lecture
+seule apres nouvelle confirmation humaine.
+
+### Pilote NRC023496 - Etape D et cloture - 2026-09-04
+
+Verification finale autorisee et executee avec `verify-cisco-remote.txt`. Le JSON a
+ete ecrit sur la cible puis rapatrie, sans transport du payload par stdout et sans
+troncature. Les deux entrees Uninstall observees concordent sur Cisco Secure Client -
+AnyConnect VPN version `5.1.2.42`. Le service reel `csc_vpnagent` est `Running`, avec
+demarrage `Auto`.
+
+Le repertoire moderne de profils existe, mais il contient uniquement
+`AnyConnectProfile.xsd`; aucun profil VPN XML n'est present. Aucun profil approuve
+n'etait defini dans le catalogue ou inclus dans le deploiement. La connexion VPN de
+bout en bout n'a donc pas ete simulee ou declaree validee; elle necessite un profil
+approuve et un test par un technicien avec ses propres identifiants.
+
+Conclusion du cycle A-D : installation du client Cisco de base et de son agent
+confirmee complete et coherente. Limitation connue sur le profil VPN, qui ne remet pas
+en cause le perimetre du paquet installe mais interdit de revendiquer une connectivite
+VPN bout en bout. Aucun retry, rollback, uninstall, correction automatique ou acces a
+`NRC023437`. Synthese complete :
+`fixtures\legacy\NRC023496-cisco-pilot-result.expected.json`. Detail brut local :
+`_work\pilot-NRC023496-stepD-20260904\verify-cisco-result.json`.
+
+### Publication et comparaison de contenu GitHub/GitLab - 2026-09-04
+
+Le paquet `phase4_phase5_complete` contient l'ancien `server.txt` et aucune fixture
+NRC023496. Un paquet incrementiel `phase5_ui_remote_nrc023496` est donc prepare avec
+le pont UI distant, ses ajustements runner/deploy/test, les fixtures A-D et la synthese
+du second pilote. Les fixtures NRC023437 ne sont pas dupliquees.
+
+La lecture GitHub live par SSH a echoue (`Permission denied (publickey)`), mais la
+reference locale `origin/main` et le HEAD restent tous deux a `3a7a051`; la chaine de
+15 commits demandee est donc disponible localement seulement jusqu'a ce commit. La
+comparaison de contenu utilise les fichiers de chaque commit GitHub, les manifestes
+des paquets et les confirmations d'application du relais GitLab a `244c746`.
+
+Correspondances de contenu confirmees malgre les hashes recrees : GitHub `51d26c3`
+vers GitLab `defe4d1` (baseline hors domaine), `69ec36f` vers `4a5ed43` (deploiement
+Win32), `5e417d3` vers `a187c2a` (UI DryRun locale), et `3a7a051` vers `244c746`
+(premier pilote Cisco). GitLab contient en plus les commits ARCH `16fca78`, `33bb40c`
+et `497dcda`, absents du HEAD GitHub local.
+
+Une contradiction reste ouverte pour GitHub `29b0ee3`. Son contenu comprend notamment
+`sync-packages.txt`, `run-capability-baseline-remote.txt` et la fixture baseline 1.
+Le relais indique simultanement que `phase4_phase5_complete` est pret mais non applique;
+la confirmation de `244c746` ne liste que les huit fichiers du premier pilote. Aucun
+commit distinct correspondant au paquet `phase4_staging_baseline1` n'apparait dans la
+chaine GitLab fournie. Ce sous-ensemble est donc classe `GitHub-only non confirme sur
+GitLab` jusqu'a verification directe de l'arbre GitLab, et non presume present.
+
+Conclusion : les depots divergent dans les deux directions en contenu; aucun n'est un
+sur-ensemble strict prouve de l'autre. Aucun merge, force-push ou push n'a ete tente.
+Le rapport et une demande de verification de l'arbre GitLab sont transmis par
+`kbm-outbound`.

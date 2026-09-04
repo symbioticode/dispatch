@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "observationType": "cisco_post_install_read_only_summary",
+  "timestamp": "2026-09-04T22:19:26.1133867Z",
+  "stage": "D",
+  "status": "PASS_WITH_PROFILE_LIMITATION",
+  "machine": "NRC023496",
+  "executionContext": "NT AUTHORITY\\SYSTEM",
+  "applicationMatches": 2,
+  "versionMatches": 2,
+  "displayVersion": "5.1.2.42",
+  "service": {
+    "name": "csc_vpnagent",
+    "state": "Running",
+    "startMode": "Auto"
+  },
+  "profiles": {
+    "modernDirectoryPresent": true,
+    "vpnXmlFiles": 0,
+    "schemaFilePresent": true
+  },
+  "transportTruncated": false,
+  "mutationsPerformed": [
+    "write_verification_json_only"
+  ],
+  "assessment": "The Cisco base client and VPN agent are confirmed. End-to-end VPN connectivity is not confirmed because no approved VPN XML profile was deployed."
+}

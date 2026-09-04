@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "machine": "NRC023496",
+  "application": "cisco-secure-client",
+  "expectedVersion": "5.1.2.42",
+  "overallStatus": "deployment_confirmed_for_base_client",
+  "stepA": {
+    "status": "PASS",
+    "observation": "Cisco Secure Client and legacy AnyConnect were not detected in the approved Uninstall registry views or service checks."
+  },
+  "stepB": {
+    "status": "PASS",
+    "requestPath": "UI POST /deploy",
+    "dryRun": true,
+    "realDeployment": false,
+    "method": "dry-run-msiexec-direct",
+    "wingetAttempted": false,
+    "score": 95
+  },
+  "stepC": {
+    "status": "PASS",
+    "requestPath": "UI POST /deploy",
+    "attemptCount": 1,
+    "dryRun": false,
+    "realDeployment": true,
+    "method": "msiexec-direct",
+    "wingetAttempted": false,
+    "msiexecExitCode": 0,
+    "registryVersionAfterExecution": "5.1.2.42",
+    "score": 95
+  },
+  "stepD": {
+    "status": "PASS_WITH_PROFILE_LIMITATION",
+    "registryDisplayName": "Cisco Secure Client - AnyConnect VPN",
+    "registryDisplayVersion": "5.1.2.42",
+    "serviceName": "csc_vpnagent",
+    "serviceState": "Running",
+    "serviceStartMode": "Auto",
+    "modernProfileDirectoryPresent": true,
+    "vpnXmlProfilePresent": false,
+    "schemaFilePresent": true,
+    "resultTransportTruncated": false
+  },
+  "limitations": [
+    "No approved VPN XML profile was included in this deployment.",
+    "A complete VPN connection requires a technician and user credentials and was not attempted.",
+    "The result confirms the base client and VPN agent, not end-to-end VPN connectivity."
+  ],
+  "safety": {
+    "retryAttempted": false,
+    "rollbackAttempted": false,
+    "uninstallAttempted": false,
+    "automaticCorrectionAttempted": false,
+    "otherTargetTouched": false
+  },
+  "recommendation": "Treat the UI-to-remote Win32 deployment path as validated for the Cisco base client. Define and approve VPN profile staging before claiming end-to-end VPN readiness."
+}

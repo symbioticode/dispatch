@@ -133,6 +133,8 @@ Add-DispatchLog 'INFO' ("Expected version={0}" -f $expectedVersion)
 
 if ($dryRun -and $env:DISPATCH_DRYRUN_INSTALLED_VERSION) {
     $before = [pscustomobject]@{ DisplayName = $app.name; DisplayVersion = $env:DISPATCH_DRYRUN_INSTALLED_VERSION; RegistryPath = 'DRYRUN' }
+} elseif ($dryRun -and $env:DISPATCH_DRYRUN_USE_REAL_STATE -match '^(1|true|yes)$') {
+    $before = Get-DispatchInstalledApp -DisplayNamePattern $displayPattern
 } elseif ($dryRun) {
     $before = $null
 } else {

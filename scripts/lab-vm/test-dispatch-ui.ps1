@@ -11,10 +11,11 @@ try{
   $ready=$false;foreach($n in 1..50){try{$health=Invoke-RestMethod "http://localhost:$port/health" -TimeoutSec 1;$ready=$true;break}catch{Start-Sleep -Milliseconds 100}}
   if(-not $ready -or $health.phase -ne 3){throw 'health failed'}
   $catalog=Invoke-RestMethod "http://localhost:$port/catalog";if($catalog.apps.Count -ne 2){throw 'catalog failed'}
-  $body='{"machine":"UI-DRYRUN","appId":"cisco-secure-client","dryRun":true}'
+  $body='{"machine":"DRYRUN-LOCAL","appId":"cisco-secure-client","dryRun":true,"validateChannel":false}'
   $start=Invoke-RestMethod "http://localhost:$port/deploy" -Method Post -ContentType 'application/json' -Body $body
   foreach($n in 1..40){$status=Invoke-RestMethod "http://localhost:$port/status/$($start.jobId)";if($status.state -in @('success','failure')){break};Start-Sleep -Milliseconds 250}
   if($status.state -ne 'success'){throw 'job did not succeed'}
+  if($status.jobType -ne 'local-deploy'){throw 'local routing failed'}
   $log=$status.logs -join "`n";if($log -notmatch 'winget skipped: no confirmed package id'){throw 'winget skip absent'};if($log -match 'Trying winget id|winget failed|winget timed out'){throw 'unexpected winget attempt'}
   $signal=Get-Content $status.signalPath -Raw|ConvertFrom-Json
   if($signal.meta.method_used -ne 'dry-run-msiexec-direct' -or $signal.meta.method_path -ne 'direct_no_winget_id' -or $signal.meta.winget_attempted -ne $false -or $signal.meta.winget_outcome -ne 'not_configured'){throw 'D-SIG method distinction invalid'}

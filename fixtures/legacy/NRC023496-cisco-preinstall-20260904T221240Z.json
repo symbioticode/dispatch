@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "observationType": "cisco_preinstall_read_only",
+  "timestamp": "2026-09-04T22:12:40.2997975Z",
+  "machine": "NRC023496",
+  "executionContext": "NT AUTHORITY\\SYSTEM",
+  "registry": {
+    "paths": [
+      "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*",
+      "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*"
+    ],
+    "displayNamePattern": "Cisco Secure Client|Cisco AnyConnect Secure Mobility Client",
+    "matches": []
+  },
+  "services": {
+    "namesChecked": [
+      "vpnagent",
+      "csc_vpnagent",
+      "acwebsecagent",
+      "csc_iseagent"
+    ],
+    "displayNamePattern": "Cisco Secure Client|Cisco AnyConnect",
+    "matches": []
+  },
+  "mutationsPerformed": [],
+  "conclusion": "Cisco Secure Client and legacy Cisco AnyConnect were not detected by the approved registry and service checks.",
+  "limitations": [
+    "This was a read-only application inventory under SYSTEM.",
+    "No MSI was executed, no staging occurred, and no application setting was changed.",
+    "Absence is limited to the registry display-name patterns and service identifiers listed above."
+  ]
+}

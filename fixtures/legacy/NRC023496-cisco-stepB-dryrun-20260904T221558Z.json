@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "observationType": "cisco_targeted_ui_dryrun",
+  "timestamp": "2026-09-04T22:15:58.0459460Z",
+  "stage": "B",
+  "status": "PASS",
+  "machine": "NRC023496",
+  "application": "cisco-secure-client",
+  "requestPath": "UI POST /deploy",
+  "jobType": "remote-deploy",
+  "dryRun": true,
+  "realDeployment": false,
+  "beforeVersion": "",
+  "simulatedAfterVersion": "5.1.2.42",
+  "methodUsed": "dry-run-msiexec-direct",
+  "methodPath": "direct_no_winget_id",
+  "wingetAttempted": false,
+  "wingetOutcome": "not_configured",
+  "score": 95,
+  "installerExecuted": false,
+  "assessment": "The UI-to-remote DryRun decision agrees with step A: Cisco was not detected, winget was skipped because no confirmed ID exists, and msiexec was selected only as a simulation.",
+  "nextGate": "Await an explicit instruction to perform the real deployment now before step C."
+}
