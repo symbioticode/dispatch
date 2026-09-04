@@ -1,0 +1,258 @@
+# =============================================================================
+# DISPATCH - generic Win32 MSI deployment
+# Version     : 0.1.0
+# Execution   : Get-Content deploy.txt -Raw | Invoke-Expression
+# Compatibility: Windows PowerShell 5.1, ASCII source, no network downloads
+# =============================================================================
+
+$ErrorActionPreference = 'Stop'
+
+function Add-DispatchLog {
+    param([string]$Level, [string]$Message)
+    $script:LogLines += ('{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message)
+}
+
+function ConvertTo-DispatchJsonString {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    $text = "$Value"
+    $text = $text -replace '\\', '\\'
+    $text = $text -replace '"', '\"'
+    $text = $text -replace "`r", '\r'
+    $text = $text -replace "`n", '\n'
+    return $text
+}
+
+function ConvertTo-DispatchHtml {
+    param($Value)
+    $text = "$Value"
+    $text = $text -replace '&', '&amp;'
+    $text = $text -replace '<', '&lt;'
+    $text = $text -replace '>', '&gt;'
+    $text = $text -replace '"', '&quot;'
+    return $text
+}
+
+function Get-DispatchInstalledApp {
+    param([string]$DisplayNamePattern)
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    $matches = @(Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue | Where-Object {
+        $_.DisplayName -and $_.DisplayName -match $DisplayNamePattern
+    } | Sort-Object DisplayVersion -Descending)
+    if ($matches.Count -gt 0) {
+        return [pscustomobject]@{
+            DisplayName = $matches[0].DisplayName
+            DisplayVersion = $matches[0].DisplayVersion
+            RegistryPath = $matches[0].PSPath
+        }
+    }
+    return $null
+}
+
+function Test-DispatchVersion {
+    param([string]$Observed, [string]$Expected, [string]$MatchMode)
+    if (-not $Observed -or -not $Expected) { return $false }
+    if ($MatchMode -eq 'prefix') { return $Observed -like ($Expected + '*') }
+    return $Observed -eq $Expected
+}
+
+function Invoke-DispatchProcessWithTimeout {
+    param(
+        [string]$FilePath,
+        [string[]]$ArgumentList,
+        [int]$TimeoutSeconds,
+        [string]$LogPath
+    )
+    $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru -WindowStyle Hidden -RedirectStandardOutput $LogPath -RedirectStandardError ($LogPath + '.err')
+    try {
+        Wait-Process -Id $process.Id -Timeout $TimeoutSeconds -ErrorAction Stop
+    } catch {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        return [pscustomobject]@{ TimedOut = $true; ExitCode = $null }
+    }
+    $exitCode = (Get-Process -Id $process.Id -ErrorAction SilentlyContinue).ExitCode
+    if ($null -eq $exitCode) { $exitCode = $process.ExitCode }
+    return [pscustomobject]@{ TimedOut = $false; ExitCode = $exitCode }
+}
+
+$script:LogLines = @()
+$started = Get-Date
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$dryRun = $env:DISPATCH_DRY_RUN -match '^(1|true|yes)$'
+$appId = $env:DISPATCH_APP_ID
+$machine = if ($env:DISPATCH_MACHINE) { $env:DISPATCH_MACHINE } else { $env:COMPUTERNAME }
+$root = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
+$catalogPath = Join-Path $root 'catalog.json'
+$outputDir = if ($env:DISPATCH_OUTPUT_DIR) { $env:DISPATCH_OUTPUT_DIR } else { 'C:\Windows\TEMP' }
+$timeoutSeconds = if ($env:DISPATCH_WINGET_TIMEOUT_SECONDS -match '^\d+$') { [int]$env:DISPATCH_WINGET_TIMEOUT_SECONDS } else { 120 }
+
+if (-not $appId) { throw 'DISPATCH_APP_ID is required.' }
+if (-not (Test-Path -LiteralPath $catalogPath)) { throw "Catalog not found: $catalogPath" }
+$catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
+$app = @($catalog.apps | Where-Object { $_.id -eq $appId } | Select-Object -First 1)[0]
+if (-not $app) { throw "Unknown app id: $appId" }
+if (-not $app.win32) { throw "App is not declared win32: $appId" }
+
+$expectedVersion = if ($env:DISPATCH_EXPECTED_VERSION) { $env:DISPATCH_EXPECTED_VERSION } else { $app.expectedVersion }
+$msiPath = if ($env:DISPATCH_MSI_PATH) { $env:DISPATCH_MSI_PATH } else { Join-Path $root $app.msiPath }
+$wingetId = $app.wingetId
+$displayPattern = $app.registryDisplayNamePattern
+$versionMatch = if ($app.versionMatch) { $app.versionMatch } else { 'exact' }
+
+if (-not $expectedVersion) { throw "Expected version is not confirmed for $appId. Set DISPATCH_EXPECTED_VERSION only from an approved source." }
+if (-not $displayPattern) { throw "Registry display-name pattern is not configured for $appId." }
+
+New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
+$safeAppId = $appId -replace '[^A-Za-z0-9_.-]', '_'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$baseName = 'Dispatch_{0}_{1}' -f $safeAppId,$stamp
+$processLog = Join-Path $outputDir ($baseName + '_process.log')
+
+Add-DispatchLog 'INFO' ("Start app={0} machine={1} context={2} dryRun={3}" -f $appId,$machine,$identity,$dryRun)
+Add-DispatchLog 'INFO' ("Expected version={0}" -f $expectedVersion)
+
+if ($dryRun -and $env:DISPATCH_DRYRUN_INSTALLED_VERSION) {
+    $before = [pscustomobject]@{ DisplayName = $app.name; DisplayVersion = $env:DISPATCH_DRYRUN_INSTALLED_VERSION; RegistryPath = 'DRYRUN' }
+} elseif ($dryRun) {
+    $before = $null
+} else {
+    $before = Get-DispatchInstalledApp -DisplayNamePattern $displayPattern
+}
+
+$beforeVersion = if ($before) { $before.DisplayVersion } else { $null }
+$alreadyCurrent = $before -and (Test-DispatchVersion -Observed $beforeVersion -Expected $expectedVersion -MatchMode $versionMatch)
+$methodUsed = 'none'
+$actionExitCode = 0
+$timedOut = $false
+
+if ($alreadyCurrent) {
+    Add-DispatchLog 'OK' ("Already current: {0} {1}" -f $before.DisplayName,$beforeVersion)
+} elseif ($dryRun) {
+    if ($wingetId) {
+        $methodUsed = 'dry-run-winget'
+        Add-DispatchLog 'DRYRUN' ("Would try winget id {0} with timeout {1}s" -f $wingetId,$timeoutSeconds)
+    } else {
+        Add-DispatchLog 'INFO' 'winget skipped: no confirmed package id.'
+    }
+    $methodUsed = 'dry-run-msiexec'
+    Add-DispatchLog 'DRYRUN' ("Would run msiexec against pre-staged path {0}" -f $msiPath)
+} else {
+    $wingetSucceeded = $false
+    if ($wingetId) {
+        $wingetCommand = Get-Command winget -ErrorAction SilentlyContinue
+        if ($wingetCommand) {
+            Add-DispatchLog 'INFO' ("Trying winget id {0}" -f $wingetId)
+            $wingetArgs = @('install','--id',$wingetId,'--exact','--silent','--accept-package-agreements','--accept-source-agreements','--disable-interactivity')
+            $wingetResult = Invoke-DispatchProcessWithTimeout -FilePath $wingetCommand.Source -ArgumentList $wingetArgs -TimeoutSeconds $timeoutSeconds -LogPath $processLog
+            $timedOut = $wingetResult.TimedOut
+            $actionExitCode = $wingetResult.ExitCode
+            $wingetSucceeded = (-not $timedOut) -and ($actionExitCode -eq 0)
+            if ($wingetSucceeded) { $methodUsed = 'winget'; Add-DispatchLog 'OK' 'winget returned exit code 0.' }
+            elseif ($timedOut) { Add-DispatchLog 'WARN' 'winget timed out; falling back to pre-staged MSI.' }
+            else { Add-DispatchLog 'WARN' ("winget failed with exit code {0}; falling back to pre-staged MSI." -f $actionExitCode) }
+        } else {
+            Add-DispatchLog 'WARN' 'winget is not resolved; falling back to pre-staged MSI.'
+        }
+    } else {
+        Add-DispatchLog 'INFO' 'winget skipped: no confirmed package id.'
+    }
+    if (-not $wingetSucceeded) {
+        if (-not (Test-Path -LiteralPath $msiPath -PathType Leaf)) { throw "Pre-staged MSI not found: $msiPath" }
+        Add-DispatchLog 'INFO' ("Installing pre-staged MSI: {0}" -f $msiPath)
+        $msiArgs = @('/i',('"' + $msiPath + '"'),'/quiet','/norestart')
+        $msiResult = Invoke-DispatchProcessWithTimeout -FilePath 'msiexec.exe' -ArgumentList $msiArgs -TimeoutSeconds $timeoutSeconds -LogPath $processLog
+        $timedOut = $msiResult.TimedOut
+        $actionExitCode = $msiResult.ExitCode
+        $methodUsed = 'msiexec'
+        if ($timedOut) { Add-DispatchLog 'ERROR' 'msiexec timed out.' }
+        elseif ($actionExitCode -in @(0,1641,3010)) { Add-DispatchLog 'OK' ("msiexec accepted exit code {0}." -f $actionExitCode) }
+        else { Add-DispatchLog 'ERROR' ("msiexec failed with exit code {0}." -f $actionExitCode) }
+    }
+}
+
+if ($dryRun -and -not $alreadyCurrent) {
+    $after = [pscustomobject]@{ DisplayName = $app.name; DisplayVersion = $expectedVersion; RegistryPath = 'DRYRUN' }
+} elseif ($alreadyCurrent) {
+    $after = $before
+} else {
+    $after = Get-DispatchInstalledApp -DisplayNamePattern $displayPattern
+}
+$afterVersion = if ($after) { $after.DisplayVersion } else { $null }
+$verified = $after -and (Test-DispatchVersion -Observed $afterVersion -Expected $expectedVersion -MatchMode $versionMatch)
+if ($verified) { Add-DispatchLog 'OK' ("Post-check confirmed version {0}." -f $afterVersion) }
+else { Add-DispatchLog 'ERROR' ("Post-check did not confirm expected version {0}; observed {1}." -f $expectedVersion,$afterVersion) }
+
+$reachScore = 100
+$installScore = if ($verified) { 100 } else { 0 }
+# TODO(DISPATCH-WIN32-COVERAGE-001): replace this neutral proxy with a verified
+# machine-wide availability definition for each Win32 product.
+$coverageScore = if ($verified) { 100 } else { 0 }
+$reliabilityScore = if ($verified) { 50 } else { 0 }
+$score = [int](($reachScore * 0.25) + ($installScore * 0.40) + ($coverageScore * 0.25) + ($reliabilityScore * 0.10))
+$label = if ($score -ge 85) { 'EXCELLENT' } elseif ($score -ge 60) { 'GOOD' } elseif ($score -ge 35) { 'DEGRADED' } else { 'CRITICAL' }
+$flags = @('WIN32_COVERAGE_TODO')
+if ($dryRun) { $flags += 'DRY_RUN' }
+if ($timedOut) { $flags += 'METHOD_TIMEOUT' }
+$flagJson = @($flags | ForEach-Object { '"' + (ConvertTo-DispatchJsonString $_) + '"' }) -join ','
+
+$jsonLines = @(
+    '{',
+    '  "dsig_version": "0.5",',
+    ('  "score": {0},' -f $score),
+    ('  "label": "{0}",' -f (ConvertTo-DispatchJsonString $label)),
+    '  "trend": "STABLE",',
+    ('  "timestamp": "{0}",' -f (Get-Date).ToUniversalTime().ToString('o')),
+    '  "ttl": 604800,',
+    ('  "source_id": "dispatch-node-{0}",' -f (ConvertTo-DispatchJsonString $env:COMPUTERNAME)),
+    ('  "machine": "{0}",' -f (ConvertTo-DispatchJsonString $machine)),
+    ('  "app_id": "{0}",' -f (ConvertTo-DispatchJsonString $appId)),
+    '  "baseline_cycles": 0,',
+    '  "dimensions": {',
+    ('    "reach": {{ "score": {0} }},' -f $reachScore),
+    ('    "install": {{ "score": {0} }},' -f $installScore),
+    ('    "coverage": {{ "score": {0} }},' -f $coverageScore),
+    ('    "reliability": {{ "score": {0} }}' -f $reliabilityScore),
+    '  },',
+    ('  "flags": [{0}],' -f $flagJson),
+    '  "meta": {',
+    ('    "method_used": "{0}",' -f (ConvertTo-DispatchJsonString $methodUsed)),
+    '    "last_known_good_method": "unknown",',
+    ('    "execution_context": "{0}",' -f (ConvertTo-DispatchJsonString $identity)),
+    ('    "clm_active": {0},' -f ($(if ($ExecutionContext.SessionState.LanguageMode -eq 'ConstrainedLanguage') { 'true' } else { 'false' }))),
+    '    "cb_blocked_methods": [],',
+    ('    "dry_run": {0},' -f ($(if ($dryRun) { 'true' } else { 'false' }))),
+    ('    "before_version": "{0}",' -f (ConvertTo-DispatchJsonString $beforeVersion)),
+    ('    "after_version": "{0}"' -f (ConvertTo-DispatchJsonString $afterVersion)),
+    '  }',
+    '}'
+)
+$json = $jsonLines -join "`r`n"
+$signalPath = Join-Path $outputDir ($baseName + '_dsig.json')
+$json | Set-Content -LiteralPath $signalPath -Encoding ASCII
+[void]($json | ConvertFrom-Json)
+
+$badgeClass = if ($verified) { 'ok' } else { 'bad' }
+$htmlLog = @($script:LogLines | ForEach-Object { '<li>' + (ConvertTo-DispatchHtml $_) + '</li>' }) -join "`r`n"
+$htmlLines = @(
+    '<!doctype html>',
+    '<html><head><meta charset="utf-8"><title>Dispatch report</title>',
+    '<style>body{font-family:Segoe UI,Arial;margin:2rem;background:#111827;color:#e5e7eb}.card{background:#1f2937;padding:1rem;border-radius:8px;margin-bottom:1rem}.badge{padding:.3rem .6rem;border-radius:4px;font-weight:700}.ok{background:#166534}.bad{background:#991b1b}pre{white-space:pre-wrap;background:#030712;padding:1rem}li{margin:.3rem 0}</style>',
+    '</head><body>',
+    ('<h1>Dispatch - {0}</h1>' -f (ConvertTo-DispatchHtml $app.name)),
+    ('<div class="card"><span class="badge {0}">{1} - {2}</span><p>Machine: {3}</p><p>Method: {4}</p><p>Context: {5}</p></div>' -f $badgeClass,$score,$label,(ConvertTo-DispatchHtml $machine),(ConvertTo-DispatchHtml $methodUsed),(ConvertTo-DispatchHtml $identity)),
+    ('<div class="card"><h2>Log</h2><ul>{0}</ul></div>' -f $htmlLog),
+    ('<div class="card"><h2>D-SIG JSON</h2><pre>{0}</pre></div>' -f (ConvertTo-DispatchHtml $json)),
+    '</body></html>'
+)
+$reportPath = Join-Path $outputDir ($baseName + '.html')
+$htmlLines -join "`r`n" | Set-Content -LiteralPath $reportPath -Encoding ASCII
+
+Write-Output ('DISPATCH_RESULT={0}' -f $(if ($verified) { 'SUCCESS' } else { 'FAILURE' }))
+Write-Output ('DISPATCH_DRY_RUN={0}' -f $dryRun)
+Write-Output ('DISPATCH_METHOD={0}' -f $methodUsed)
+Write-Output ('DISPATCH_SIGNAL={0}' -f $signalPath)
+Write-Output ('DISPATCH_REPORT={0}' -f $reportPath)
+if (-not $verified) { throw 'Deployment verification failed.' }
