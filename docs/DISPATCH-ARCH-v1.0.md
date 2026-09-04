@@ -230,7 +230,8 @@ interne, **jamais publiés sur GitLab/GitHub**.
 
 - **Hôte** : `NRC063774.ds.nrc.ca` (poste FST de référence, déjà dans le domaine `ds.nrc.ca`)
 - **Chemin UNC** : `\\NRC063774.ds.nrc.ca\NRC-Software`
-- **Chemin local** : `D:\dispatch-packages\` sur `NRC063774`
+- **Chemin local** : `C:\dispatch-packages\` sur `NRC063774` (migré depuis une clé USB
+  `D:` le 2026-09-04 — disque interne NTFS, indépendant de tout support amovible)
 - **Structure** : `app/version/fichier` (ex. `cisco-secure-client/5.1.1.42/cisco-secure-client-win-5.1.1.42-core-vpn-predeploy-k9.msi`)
 
 > Règle « hostnames toujours, jamais les IPs » : le partage est référencé uniquement par son
