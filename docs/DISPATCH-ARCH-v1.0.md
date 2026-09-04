@@ -263,6 +263,15 @@ du réseau** au moment de l'exécution et testable en DryRun sans connectivité 
 
 `packages\` reste gitignored ; le catalogue (`catalog.json`) pointe en local.
 
+> **Constat préparation Phase 4 (2026-09-04, dispatch-01)** : le partage est atteignable
+> en mappage interactif `net use Z: \\NRC063774.ds.nrc.ca\NRC-Software` avec un compte
+> `ds.nrc.ca` (statut `OK`), mais ce mappage est lié au jeton de la **session
+> interactive** — il n'est pas visible dans un autre contexte d'exécution (ex. contexte
+> Codex), où l'accès UNC retourne `Access is denied`. Le contexte qui exécutera Dispatch
+> doit être choisi et validé avant tout staging automatisé ; en attendant, copie manuelle
+> des MSI approuvés vers `packages\` local. Référencer le partage par hostname
+> `\\NRC063774.ds.nrc.ca\NRC-Software`, jamais par IP.
+
 ### Rôle de l'hôte (à trancher)
 
 `NRC063774` joue aujourd'hui le rôle de **serveur de fichiers partagé** pour le catalogue
