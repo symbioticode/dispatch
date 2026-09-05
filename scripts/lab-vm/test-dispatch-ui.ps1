@@ -9,8 +9,11 @@ $cmd="`$env:DISPATCH_ROOT='$root';`$env:DISPATCH_PORT='$port';`$env:DISPATCH_OUT
 $process=Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',$cmd) -RedirectStandardOutput $serverLog -RedirectStandardError ($serverLog+'.err') -PassThru -WindowStyle Hidden
 try{
   $ready=$false;foreach($n in 1..50){try{$health=Invoke-RestMethod "http://localhost:$port/health" -TimeoutSec 1;$ready=$true;break}catch{Start-Sleep -Milliseconds 100}}
-  if(-not $ready -or $health.phase -ne 3){throw 'health failed'}
-  $catalog=Invoke-RestMethod "http://localhost:$port/catalog";if($catalog.apps.Count -ne 2){throw 'catalog failed'}
+  if(-not $ready -or $health.phase -ne 5 -or $health.version -ne '0.6.3'){throw 'health failed'}
+  $catalog=Invoke-RestMethod "http://localhost:$port/catalog";if($catalog.apps.Count -ne 4){throw 'catalog failed'};if(@($catalog.apps|Where-Object uiEnabled -eq $false).Count -ne 2){throw 'catalog readiness failed'}
+  $page=(Invoke-WebRequest "http://localhost:$port/" -UseBasicParsing).Content;if($page -notmatch 'v0.6.3 / Phase 5' -or $page -notmatch 'Validate remote channel' -or $page -notmatch 'Connection address \(runtime only, optional\)'){throw 'versioned remote UI markers missing'}
+  try{Invoke-RestMethod "http://localhost:$port/deploy" -Method Post -ContentType 'application/json' -Body '{"machine":"DRYRUN-LOCAL","appId":"nextcloud-desktop","dryRun":true,"validateChannel":false}'|Out-Null;throw 'disabled app was accepted'}catch{if($_.Exception.Response.StatusCode.value__ -ne 400){throw}}
+  try{Invoke-RestMethod "http://localhost:$port/deploy" -Method Post -ContentType 'application/json' -Body '{"machine":"NRC063774","appId":"entrust-certificate-identity","dryRun":false,"validateChannel":false,"confirmation":"DEPLOY:NRC063774:entrust-certificate-identity"}'|Out-Null;throw 'unapproved real app was accepted'}catch{if($_.Exception.Response.StatusCode.value__ -ne 400){throw}}
   $body='{"machine":"DRYRUN-LOCAL","appId":"cisco-secure-client","dryRun":true,"validateChannel":false}'
   $start=Invoke-RestMethod "http://localhost:$port/deploy" -Method Post -ContentType 'application/json' -Body $body
   foreach($n in 1..40){$status=Invoke-RestMethod "http://localhost:$port/status/$($start.jobId)";if($status.state -in @('success','failure')){break};Start-Sleep -Milliseconds 250}

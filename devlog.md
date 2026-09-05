@@ -621,3 +621,73 @@ Conclusion : les depots divergent dans les deux directions en contenu; aucun n'e
 sur-ensemble strict prouve de l'autre. Aucun merge, force-push ou push n'a ete tente.
 Le rapport et une demande de verification de l'arbre GitLab sont transmis par
 `kbm-outbound`.
+
+### UI versionnee et catalogue visible - 2026-09-04
+
+L'UI servie sur le port 8080 provenait encore d'un ancien processus PowerShell charge
+avant l'integration du canal distant. Le fichier `server.txt` etait plus recent que la
+page en memoire. L'ancien listener a ete remplace par la version `0.6.0`, Phase 5.
+La route `/health` publie maintenant explicitement `version=0.6.0` et `phase=5`; la
+page affiche la meme version et le bouton distinct `Validate remote channel`.
+
+Le catalogue Dispatch expose maintenant les quatre applications presentes dans le
+catalogue de staging approuve. Cisco et Entrust restent selectionnables. Nextcloud est
+visible mais desactive tant que DisplayName/DisplayVersion n'ont pas ete observes sur
+une cible. Microsoft Teams est visible mais desactive car son payload est un EXE et la
+chaine generique actuelle ne fournit qu'un fallback MSI valide. L'API refuse aussi ces
+deux applications non pretes, afin que la restriction ne repose pas uniquement sur le
+navigateur.
+
+Le harnais local verifie : version/phase de `/health`, quatre entrees catalogue, deux
+entrees non pretes, refus HTTP 400 de Nextcloud, marqueur du canal distant et flux
+Cisco DryRun D-SIG 95. Le serveur actif expose bien quatre applications et le pont
+distant. Aucun deploiement supplementaire n'a ete lance.
+
+### Correctif isolation de cible UI 0.6.1 - 2026-09-04
+
+Un essai utilisateur Entrust demandait `NRC063774`, `dryRun=false`. Le serveur 0.6.0
+avait herite de l'override de connexion transitoire utilise auparavant pour
+`NRC023496`; comme il ne redefinissait cette variable que lorsque le hostname
+correspondait, le processus enfant a reutilise la valeur heritee et PsExec a contacte
+la mauvaise cible. Le runner a pu restager `catalog.json`, `deploy.txt` et le MSI
+Entrust sur NRC023496. Aucune installation Entrust n'a eu lieu : `deploy.txt` a refuse
+le statut `staged-detection-pending` avant `msiexec`, avec code distant 1.
+
+Le listener 8080 a ete arrete pendant la correction. En version 0.6.1, chaque job
+distant affecte toujours `DISPATCH_TARGET_CONNECTION` : override uniquement lorsque
+son hostname configure correspond exactement, sinon hostname demande lui-meme. Un
+override herite ne peut plus traverser une cible differente. Les sorties PsExec
+remplacent aussi toute adresse de connexion transitoire par le hostname canonique.
+
+Le garde de statut est maintenant dans POST `/deploy` avant creation du processus :
+une application autre que `staged-local` ne peut pas lancer un deploiement reel. Dans
+l'UI, decocher DryRun sur Entrust desactive egalement Deploy et explique le blocage.
+Le harnais confirme le refus HTTP 400 de l'essai Entrust reel avant tout canal distant.
+
+### Adresse de connexion hors domaine - UI 0.6.2 - 2026-09-04
+
+La validation suivante vers `NRC063774` a echoue normalement sur la resolution du nom :
+hors domaine, le hostname canonique n'est pas resolvable sans une adresse de transport.
+Le job est passe de `running` a `failure` apres la fin de PsExec. L'erreur anterieure
+sur le hostname canonique ne figurait pas dans le fichier de ce job; l'UI affichait
+encore temporairement les lignes du job precedent avant le premier polling.
+
+La version 0.6.2 ajoute un champ `Connection address (runtime only, optional)`. Le
+hostname reste l'identite versionnable et rapportee; l'adresse est transmise uniquement
+au processus enfant, n'est pas stockee dans `job.json`, et est remplacee par le hostname
+dans les logs. Sans valeur, le serveur tente le hostname. Les logs sont maintenant
+vides des le lancement d'un nouveau job pour eviter tout melange visuel.
+
+### Resultat distant inaccessible au serveur - UI 0.6.3 - 2026-09-04
+
+Le DryRun Entrust sur `NRC063774` a termine avec PsExec 0 et les marqueurs
+`DISPATCH_REMOTE_SIGNAL` puis `DISPATCH_REMOTE_RESULT=SUCCESS`. Le D-SIG recupere sans
+relancer le job confirme `dry_run=true`, `real_deployment=false`, methode
+`dry-run-msiexec-direct`, version simulee `11.0.1.42` et score 95.
+
+Le statut UI indiquait pourtant failure : le serveur avait ete lance avec
+`DISPATCH_OUTPUT_DIR=C:\Windows\TEMP`, dossier dans lequel le runner pouvait copier le
+rapport mais que le processus HTTP ne pouvait pas enumerer. La version 0.6.3 utilise
+desormais `_work\dispatch-output` par defaut. Pour un job distant, le marqueur terminal
+du runner fait aussi autorite si le D-SIG ne peut pas etre relu localement; ce marqueur
+n'est emis qu'apres copie reussie. Aucun second DryRun distant n'a ete lance.
