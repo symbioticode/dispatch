@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "snapshotType": "documented_observation_not_pass_fail",
+  "date": "2026-09-08",
+  "axes": {
+    "operatorDomainPosition": "ds.nrc.ca_domain_joined",
+    "targetDomainPosition": "ds.nrc.ca"
+  },
+  "operator": {
+    "hostname": "NRC023499",
+    "identity": "NRC023499\\opencode",
+    "identityScope": "local_machine_account"
+  },
+  "target": "NRC023437",
+  "reasonForTargetChoice": "Previously observed direct WinHTTP access avoided adding a proxy variable.",
+  "transport": {
+    "adminShareAccessible": true,
+    "psexecRemoteExecution": true,
+    "runtimeCredentialManagerTransportUsed": true,
+    "connectionAddressRetained": false,
+    "runnerQuoteFixValidated": true
+  },
+  "result": {
+    "executionIdentity": "NT AUTHORITY\\SYSTEM",
+    "languageMode": "FullLanguage",
+    "carbonBlackDetectionStatus": "not_detected_with_known_names",
+    "carbonBlackConfidence": "limited",
+    "iexTxtExecutes": true,
+    "httpListenerLoadsViaIex": true,
+    "wingetPresent": false,
+    "gitlabcDnsResolved": true,
+    "gitlabcTcp443Reachable": true
+  },
+  "installerInvoked": false,
+  "conclusion": "The domain-joined operator to domain target capability path completed without a quoting or result-transfer regression."
+}

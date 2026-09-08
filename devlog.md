@@ -752,3 +752,44 @@ n'est emis qu'apres copie reussie. Aucun second DryRun distant n'a ete lance.
   donc aligne les fichiers, puis la reference et l'index ont ete pointes vers le
   commit Sprint 1. `C:\TEMP\dispatch` et `C:\TEMP\dispatch-sprint1` avaient le
   meme HEAD et un status propre a la fin du controle.
+
+## Sprint 2 - operateur domaine ds.nrc.ca - 2026-09-08
+
+### Tache 1 - sonde locale NRC023499
+
+- Precondition PASS : hostname `NRC023499`, `PartOfDomain=true`, domaine
+  `ds.nrc.ca`. Identite d'execution : compte local `NRC023499\opencode`, pas un
+  compte utilisateur DS; cette distinction limite explicitement la conclusion.
+- FullLanguage, IEX et HTTPListener PASS. Aucun service/processus CB connu
+  detecte, confiance limitee. winget et msstore presents et joignables.
+- WinHTTP direct; HKCU ProxyEnable actif sans AutoConfigURL ni ProxyServer.
+- Contexte AppX : utilisateur local interactif, pas SYSTEM.
+- Comparaison : comportement identique a dispatch-01 pour les capacites
+  interactives. La difference winget/msstore avec les anciennes cibles vient du
+  contexte SYSTEM observe sur celles-ci, pas d'une preuve d'effet du domaine.
+
+### Tache 2 - runner depuis NRC023499 vers NRC023437
+
+- Premier essai par hostname arrete avant PsExec : partage admin inaccessible
+  depuis le compte local. Aucun staging ni commande distante.
+- Reprise avec l'entree Credential Manager fournie comme transport transitoire,
+  sans conserver son adresse : PASS.
+- Sur NRC023437 sous SYSTEM : FullLanguage, IEX, HTTPListener PASS; winget absent;
+  GitLabC DNS/TCP443 PASS. Le quoting PsExec et la copie du resultat sont valides.
+- Aucun `deploy.txt` ni installateur invoque; une seule cible touchee.
+
+### Tache 3 - GitLabC depuis NRC023499
+
+- DNS et TCP/443 PASS; fetch reel en lecture seule PASS avec PAT uniquement en
+  memoire, helper interactif desactive et proxy Git neutralise pour l'appel.
+- GitLab `main=94768d40`, commit relais de cloture Sprint 1. Aucun push.
+- L'arbre differe du commit local `77e26a5` dans onze fichiers texte par
+  normalisation de fins de ligne; le prochain paquet cible `94768d40` comme base.
+
+### Tache 4 - consolidation
+
+- Matrice et comparaison champ par champ ajoutees a
+  `docs/CAPABILITY-BASELINES.md`.
+- Fixtures non sensibles ajoutees pour la sonde locale et le chemin distant.
+- Les observations hors domaine, res.nrc.gc.ca et corp.nrc.gc.ca restent
+  inchangees. Aucun commit et aucun push dans cette session.

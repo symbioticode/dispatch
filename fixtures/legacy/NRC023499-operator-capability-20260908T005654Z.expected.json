@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "snapshotType": "documented_observation_not_pass_fail",
+  "timestamp": "2026-09-08T00:56:54-04:00",
+  "axes": {
+    "operatorDomainPosition": "ds.nrc.ca_domain_joined",
+    "targetDomainPosition": "same_local_ds.nrc.ca_workstation"
+  },
+  "machine": {
+    "hostname": "NRC023499",
+    "partOfDomain": true,
+    "domain": "ds.nrc.ca"
+  },
+  "execution": {
+    "identity": "NRC023499\\opencode",
+    "identityScope": "local_machine_account",
+    "isSystem": false,
+    "languageMode": "FullLanguage"
+  },
+  "capabilities": {
+    "carbonBlackDetectionStatus": "not_detected_with_known_names",
+    "carbonBlackConfidence": "limited",
+    "iexTxtExecutes": true,
+    "httpListenerLoadsViaIex": true,
+    "wingetPresent": true,
+    "wingetSourceListExitCode": 0,
+    "msstorePresent": true,
+    "msstoreProbeExitCode": 0,
+    "msstoreReachable": true,
+    "winHttp": "direct_access",
+    "hkcuProxyEnabled": true,
+    "hkcuAutoConfigPresent": false,
+    "hkcuProxyServerPresent": false,
+    "gitlabcDnsResolved": true,
+    "gitlabcTcp443Reachable": true,
+    "appxContext": "NRC023499\\opencode",
+    "appxSystemContext": false
+  },
+  "comparison": {
+    "offDomainInteractive": "Same observed CB confidence, FullLanguage, IEX, HTTPListener, winget, msstore, direct WinHTTP and local-user AppX context.",
+    "offDomainToManagedSystem": "Differs in identity and winget/msstore: that capture ran as SYSTEM, where both package tools were absent.",
+    "mostImportantQualification": "The machine is domain joined, but this process used a local machine account. No claim is made for a DS user execution context."
+  },
+  "rawResultLocation": "_work/sprint2 (local only, not versioned)",
+  "connectionAddressRetained": false
+}
