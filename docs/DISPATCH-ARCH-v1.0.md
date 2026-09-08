@@ -323,3 +323,28 @@ to CyberDefence as a configuration observation — not as an exploit or vulnerab
 ---
 
 *DISPATCH-ARCH-v1.0 | FST Team | NRC-CNRC | May 2026*
+
+---
+
+## 11. Typed application schema (Sprint 1 addendum)
+
+`catalog.json` schema version 2 separates installation from verification:
+
+- `installer.type`: `msi`, `exe`, or `msix`;
+- `installer.path`: repository-relative path in the local, gitignored staging tree;
+- `installer.silentArgs`: application-specific approved arguments;
+- optional `installer.transformPath` for MSI transforms;
+- `detection.type`: `registry`, `fileVersion`, or `script`;
+- type-specific detection fields and a common `expectedVersion` / `versionMatch`.
+
+The script detection contract is deliberately narrow: a CB-safe `.txt` loaded by
+IEX emits exactly a `DISPATCH_DETECTED_VERSION=<value>` marker. Unknown real silent
+arguments or detection metadata block approval; they are never guessed.
+
+The active deployment policy temporarily disables winget. Two Cisco pilots validate
+the pre-staged MSI path under SYSTEM, while no comparable end-to-end winget evidence
+exists and baseline observations show it unresolved in that context. Reintroduction
+requires a separately approved experiment and D-SIG evidence.
+
+Repository and operational boundaries are defined in `docs/GIT-GOVERNANCE.md` and
+`docs/SCOPE-BOUNDARIES.md`.

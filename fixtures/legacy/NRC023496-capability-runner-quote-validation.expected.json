@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "snapshotType": "documented_observation_not_pass_fail",
+  "date": "2026-09-08",
+  "target": "NRC023496",
+  "operation": "read_only_capability_probe",
+  "runnerQuoteFixValidated": true,
+  "result": {
+    "executionIdentity": "NT AUTHORITY\\SYSTEM",
+    "languageMode": "FullLanguage",
+    "iexTxtExecutes": true,
+    "httpListenerLoadsViaIex": true,
+    "wingetPresent": false,
+    "gitlabcDnsResolved": true,
+    "gitlabcTcp443Reachable": true
+  },
+  "comparison": "No regression from the 2026-09-04 managed-target observation; the added GitLabC read-reachability fields were also populated.",
+  "mutations": [
+    "Temporary probe and result files written under the existing approved target staging path only"
+  ],
+  "installerInvoked": false,
+  "connectionAddressRetained": false
+}

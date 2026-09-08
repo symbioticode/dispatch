@@ -45,23 +45,32 @@ if ($action -eq 'validate-command') {
     $catalog = Get-Content -LiteralPath $localCatalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $app = @($catalog.apps | Where-Object { $_.id -eq $appId } | Select-Object -First 1)[0]
     if (-not $app) { throw ('Unknown app id: {0}' -f $appId) }
-    $localMsiPath = Join-Path $localRoot $app.msiPath
-    if (-not (Test-Path -LiteralPath $localMsiPath -PathType Leaf)) { throw ('Local staged MSI not found: {0}' -f $localMsiPath) }
+    if (-not $app.installer -or $app.installer.type -notin @('msi','exe','msix')) { throw ('Unsupported installer schema for {0}' -f $appId) }
+    $localPackagePath = Join-Path $localRoot $app.installer.path
+    if (-not (Test-Path -LiteralPath $localPackagePath -PathType Leaf)) { throw ('Local staged package not found: {0}' -f $localPackagePath) }
     $remoteRootUnc = '\\{0}\C$\support\fstinstall\dispatch' -f $connectionTarget
     $remoteScriptDirectory = Join-Path (Join-Path $remoteRootUnc 'scripts') 'endpoint-setup'
-    $remoteMsiPath = Join-Path $remoteRootUnc $app.msiPath
-    $remoteMsiDirectory = Split-Path -Parent $remoteMsiPath
-    New-Item -ItemType Directory -Path $remoteScriptDirectory,$remoteMsiDirectory -Force | Out-Null
+    $remotePackagePath = Join-Path $remoteRootUnc $app.installer.path
+    $remotePackageDirectory = Split-Path -Parent $remotePackagePath
+    New-Item -ItemType Directory -Path $remoteScriptDirectory,$remotePackageDirectory -Force | Out-Null
     Copy-Item -LiteralPath $localCatalogPath -Destination (Join-Path $remoteRootUnc 'catalog.json') -Force
     Copy-Item -LiteralPath $localDeployPath -Destination (Join-Path $remoteScriptDirectory 'deploy.txt') -Force
-    $localMsiHash = (Get-FileHash -LiteralPath $localMsiPath -Algorithm SHA256).Hash
-    if (Test-Path -LiteralPath $remoteMsiPath -PathType Leaf) {
-        $remoteMsiHash = (Get-FileHash -LiteralPath $remoteMsiPath -Algorithm SHA256).Hash
-        if ($remoteMsiHash -ne $localMsiHash) { throw ('Immutable remote MSI conflict: {0}' -f $app.msiPath) }
+    $localPackageHash = (Get-FileHash -LiteralPath $localPackagePath -Algorithm SHA256).Hash
+    if (Test-Path -LiteralPath $remotePackagePath -PathType Leaf) {
+        $remotePackageHash = (Get-FileHash -LiteralPath $remotePackagePath -Algorithm SHA256).Hash
+        if ($remotePackageHash -ne $localPackageHash) { throw ('Immutable remote package conflict: {0}' -f $app.installer.path) }
     } else {
-        Copy-Item -LiteralPath $localMsiPath -Destination $remoteMsiPath
-        $remoteMsiHash = (Get-FileHash -LiteralPath $remoteMsiPath -Algorithm SHA256).Hash
-        if ($remoteMsiHash -ne $localMsiHash) { throw ('Remote MSI SHA256 mismatch: {0}' -f $app.msiPath) }
+        Copy-Item -LiteralPath $localPackagePath -Destination $remotePackagePath
+        $remotePackageHash = (Get-FileHash -LiteralPath $remotePackagePath -Algorithm SHA256).Hash
+        if ($remotePackageHash -ne $localPackageHash) { throw ('Remote package SHA256 mismatch: {0}' -f $app.installer.path) }
+    }
+    if ($app.installer.transformPath) {
+        $localTransformPath = Join-Path $localRoot $app.installer.transformPath
+        $remoteTransformPath = Join-Path $remoteRootUnc $app.installer.transformPath
+        if (-not (Test-Path -LiteralPath $localTransformPath -PathType Leaf)) { throw ('Local staged transform not found: {0}' -f $localTransformPath) }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $remoteTransformPath) -Force | Out-Null
+        Copy-Item -LiteralPath $localTransformPath -Destination $remoteTransformPath -Force
+        if ((Get-FileHash -LiteralPath $localTransformPath -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $remoteTransformPath -Algorithm SHA256).Hash) { throw ('Remote transform SHA256 mismatch: {0}' -f $app.installer.transformPath) }
     }
     $deployPath = $remoteRoot + '\scripts\endpoint-setup\deploy.txt'
     $payload = '$env:DISPATCH_ROOT=''' + $remoteRoot + ''';' +

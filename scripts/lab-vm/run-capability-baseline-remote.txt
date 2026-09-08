@@ -53,9 +53,12 @@ New-Item -ItemType Directory -Path $remoteDirectory -Force | Out-Null
 Copy-Item -LiteralPath $probePath -Destination $remoteProbe -Force
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 $remoteCommand = "Get-Content -LiteralPath 'C:\support\fstinstall\capability-probe.txt' -Raw -Encoding ASCII | Invoke-Expression | Set-Content -LiteralPath 'C:\support\fstinstall\capability-baseline.json' -Encoding UTF8"
+# PsExec rebuilds the child command line. Preserve literal outer double quotes
+# around the complete payload, matching the Phase 5 validated deployment runner.
+$quotedRemoteCommand = '"' + $remoteCommand + '"'
 $savedErrorActionPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-$output = @(& $psexecPath ('\\{0}' -f $connectionTarget) -accepteula -nobanner -s powershell.exe -NoProfile -NonInteractive -Command $remoteCommand 2>&1 | ForEach-Object { "$_" })
+$output = @(& $psexecPath ('\\{0}' -f $connectionTarget) -accepteula -nobanner -s powershell.exe -NoProfile -NonInteractive -Command $quotedRemoteCommand 2>&1 | ForEach-Object { "$_" })
 $exitCode = $LASTEXITCODE
 $ErrorActionPreference = $savedErrorActionPreference
 if ($exitCode -ne 0) { throw ('Remote baseline failed on {0}; PsExec exit code {1}. Output: {2}' -f $target,$exitCode,($output -join ' | ')) }

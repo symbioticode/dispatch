@@ -2,66 +2,92 @@
 
 ## Purpose
 
-This protocol measures whether the execution capabilities required by Dispatch remain
-available as a machine moves through progressively managed NRC network/domain tiers.
-It is distinct from `BASELINE.md`, which describes the development workstation itself.
+This protocol measures two independent facts that the former tier 0-3 model
+combined incorrectly:
 
-The same CB-safe probe is executed at every tier:
+1. the domain position of the **operator** running Dispatch; and
+2. the domain position of the **target** being observed.
+
+An observation belongs to an ordered pair `operator position / target position`.
+It must not be generalized to another pair. `res.nrc.gc.ca` and
+`corp.nrc.gc.ca` remain pending target positions, not implied higher levels of a
+single capability ladder.
+
+The same CB-safe probe is executed at every position:
 
 ```powershell
 Get-Content .\scripts\lab-vm\capability-probe.txt -Raw | Invoke-Expression
 ```
 
-From an operator node, `run-capability-baseline-remote.txt` stages only that probe and
-executes it through an approved PsExec path. The runner rejects IP addresses: target
-hostnames are required. Its default is DryRun and no remote action occurs unless
-`DISPATCH_BASELINE_DRY_RUN=false` is set explicitly.
+From an operator node, `run-capability-baseline-remote.txt` stages only that
+probe and executes it through an approved PsExec path. The runner rejects IP
+addresses as target identity. A runtime-only connection override may bridge
+off-domain DNS gaps. Its default is DryRun.
 
-```powershell
-$env:DISPATCH_TARGET = 'NRC012345'
-$env:DISPATCH_PSEXEC_PATH = 'C:\ApprovedTools\PsExec64.exe'
-$env:DISPATCH_BASELINE_DRY_RUN = 'true'
-Get-Content .\scripts\lab-vm\run-capability-baseline-remote.txt -Raw -Encoding ASCII |
-    Invoke-Expression
-```
+## Two-axis observation matrix
 
-Unverified capabilities are recorded as unknown or not applicable. In particular,
-PsExec is not tested by looping dispatch-01 onto itself.
-
-## Tiers
-
-| Baseline | Environment | Status |
-|---|---|---|
-| 0 | `dispatch-01`, WORKGROUP, off-domain | Captured 2026-09-03 |
-| 1 | `ds.nrc.ca` (Legacy) | Captured on two targets 2026-09-04 |
-| 2 | `res.nrc.gc.ca` | Waiting for access |
-| 3 | `corp.nrc.gc.ca` | Waiting for access |
-
-## Comparison log
-
-| Tier | Date | Key probe result | Difference from previous tier |
+| Operator position | Target position | Evidence | Status |
 |---|---|---|---|
-| 0 | 2026-09-03 | FullLanguage; IEX and localhost HTTPListener work; CB names not detected (limited confidence); winget/msstore reachable; PsExec N/A | Initial observation; no predecessor |
-| 1 | 2026-09-04 | `NRC023496` and `NRC023437`: SYSTEM; FullLanguage; IEX and localhost HTTPListener work; winget not resolved under SYSTEM; CB names not detected (limited confidence) | Real PsExec path validated. WinHTTP proxy differs between targets: configured proxy on NRC023496, direct access on NRC023437. |
-| 2 | Pending | Pending | Pending |
-| 3 | Pending | Pending | Pending |
+| WORKGROUP/off-domain (`dispatch-01`) | Same local WORKGROUP host | `fixtures/lab-vm/capability-baseline-0.expected.json` | Captured 2026-09-03 |
+| WORKGROUP/off-domain (`dispatch-01`) | `ds.nrc.ca` managed endpoint | `fixtures/legacy/capability-baseline-1.expected.json` for `NRC023496` and `NRC023437` | Captured 2026-09-04 |
+| `ds.nrc.ca` operator | `ds.nrc.ca` managed endpoint | None | **Never observed; principal methodological gap for Sprint 2** |
+| Any observed operator position | `res.nrc.gc.ca` target | None | Pending access |
+| Any observed operator position | `corp.nrc.gc.ca` target | None | Pending access |
+
+The historical names "baseline 0" and "baseline 1" remain in fixture names for
+traceability only. They no longer mean successive universal capability tiers.
+
+## Existing observations, relabelled without reinterpretation
+
+| Historical label | Operator axis | Target axis | Raw observation |
+|---|---|---|---|
+| Baseline 0 | WORKGROUP/off-domain; interactive `NRC0\opencode` | Local `dispatch-01`, WORKGROUP/off-domain | FullLanguage; IEX and localhost HTTPListener worked; known CB names not detected with limited confidence; winget/msstore reachable; PsExec N/A. |
+| Baseline 1 | WORKGROUP/off-domain `dispatch-01` | Two `ds.nrc.ca` targets; execution under SYSTEM | FullLanguage; IEX and localhost HTTPListener worked; winget not resolved under SYSTEM; known CB names not detected with limited confidence. PsExec path worked. WinHTTP proxy was configured on `NRC023496` and direct on `NRC023437`. |
+
+## Preparation bias in the managed-target observation
+
+Both `ds.nrc.ca` targets had already received a manual preparation pass,
+including drivers, Windows patches and winget-related preparation. The capture
+therefore describes those prepared machines. It is **not** evidence for the
+default state immediately after reimaging.
+
+Decision: preserve the current observation as valid prepared-target evidence,
+and capture an additional freshly reimaged target baseline when such a machine
+becomes available. Reimaging either validated pilot solely to manufacture that
+sample is not justified. Until then, the fresh-image combination is explicitly
+unknown.
+
+## Operator-side GitLabC reachability
+
+Read-only observation from off-domain `dispatch-01` on 2026-09-07:
+
+- DNS resolved `gitlabc.nrc-cnrc.gc.ca` through its Azure CNAME;
+- TCP/443 succeeded;
+- HTTPS `/users/sign_in` returned HTTP 200;
+- no GitLab remote is configured in the canonical worktree;
+- an initial non-interactive fetch was diverted into Git Credential Manager and
+  did not complete; a PAT-backed PowerShell API attempt followed the unresolved
+  PAC proxy and a curl attempt timed out;
+- a real `git fetch` then succeeded after disabling the interactive credential
+  helper, supplying the approved PAT only in process memory, and bypassing the
+  unreliable proxy setting for that call. GitLab `main` resolved to `87b06eb`,
+  matching the canonical GitHub mirror at the time of the test.
+
+No push or GitLab write was attempted. Git repository read authorization from
+this operator position is therefore PASS; write authorization remains untested.
+The non-sensitive summary is preserved in
+`fixtures/lab-vm/operator-gitlabc-reachability.expected.json`.
 
 ## Interpretation rules
 
-- `sensorPresent=false` means only that the named services/processes queried by the
-  probe were not detected. It does not prove that no EDR product is installed.
-- Successful JSON completion proves that this `.txt` executed through IEX for that
-  run. It does not predict behavior under another domain policy.
-- HTTPListener, winget Store access and proxy reachability are observations tied to the
-  timestamp and execution identity in the snapshot.
-- `psexec.notApplicableHere=true` remains expected until a separate operator node can
-  test a real node-to-target path.
-- Each later snapshot must preserve raw errors rather than converting an unknown into
-  a pass or failure by inference.
-- Baseline 1 remains pending when DNS, the target admin share, the approved PsExec
-  binary, or the required execution identity is unavailable. Network reachability
-  alone is not a capability baseline.
-- The frozen probe still emits `baseline=0` and marks its internal PsExec field N/A.
-  For remote runs, tier attribution and transport success come from the remote runner
-  and `fixtures/legacy/capability-baseline-1.expected.json`; raw probe JSON is preserved
-  separately without silently rewriting it.
+- `sensorPresent=false` only means the named services/processes were not found.
+  It does not prove that no EDR product is installed.
+- Successful JSON completion proves that the `.txt` ran through IEX for that
+  observation. It does not predict behavior under another policy.
+- HTTPListener, winget, Store and proxy results are tied to timestamp, operator
+  position, target position and execution identity.
+- Each later snapshot must preserve raw errors rather than infer a pass/failure.
+- Network reachability alone is not a capability baseline.
+- The frozen probe still emits `baseline=0` and marks its internal PsExec field
+  N/A. Remote attribution and transport evidence come from the runner and the
+  wrapper fixture; raw JSON is not silently rewritten.

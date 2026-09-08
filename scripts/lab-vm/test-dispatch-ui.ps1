@@ -19,10 +19,10 @@ try{
   foreach($n in 1..40){$status=Invoke-RestMethod "http://localhost:$port/status/$($start.jobId)";if($status.state -in @('success','failure')){break};Start-Sleep -Milliseconds 250}
   if($status.state -ne 'success'){throw 'job did not succeed'}
   if($status.jobType -ne 'local-deploy'){throw 'local routing failed'}
-  $log=$status.logs -join "`n";if($log -notmatch 'winget skipped: no confirmed package id'){throw 'winget skip absent'};if($log -match 'Trying winget id|winget failed|winget timed out'){throw 'unexpected winget attempt'}
+  $log=$status.logs -join "`n";if($log -notmatch 'winget disabled by deployment policy'){throw 'winget policy decision absent'};if($log -match 'Trying winget id|winget failed|winget timed out'){throw 'unexpected winget attempt'}
   $signal=Get-Content $status.signalPath -Raw|ConvertFrom-Json
-  if($signal.meta.method_used -ne 'dry-run-msiexec-direct' -or $signal.meta.method_path -ne 'direct_no_winget_id' -or $signal.meta.winget_attempted -ne $false -or $signal.meta.winget_outcome -ne 'not_configured'){throw 'D-SIG method distinction invalid'}
+  if($signal.meta.method_used -ne 'dry-run-msi-direct' -or $signal.meta.method_path -ne 'direct_staged_package' -or $signal.meta.installer_type -ne 'msi' -or $signal.meta.winget_attempted -ne $false -or $signal.meta.winget_outcome -ne 'policy_disabled'){throw 'D-SIG method distinction invalid'}
   $report=Get-ChildItem $out -Filter 'Dispatch_cisco-secure-client_*.html'|Sort-Object LastWriteTime -Descending|Select-Object -First 1
-  $html=Get-Content $report.FullName -Raw;if($html -notmatch 'dry-run-msiexec-direct' -or $html -notmatch 'winget skipped: no confirmed package id'){throw 'HTML method distinction invalid'}
+  $html=Get-Content $report.FullName -Raw;if($html -notmatch 'dry-run-msi-direct' -or $html -notmatch 'winget disabled by deployment policy'){throw 'HTML method distinction invalid'}
   [pscustomobject]@{Result='PASS';JobId=$start.jobId;State=$status.state;Score=$signal.score;MethodUsed=$signal.meta.method_used;MethodPath=$signal.meta.method_path;WingetAttempted=$signal.meta.winget_attempted;WingetOutcome=$signal.meta.winget_outcome;Flags=($signal.flags -join ',')}|ConvertTo-Json
 }finally{Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue}

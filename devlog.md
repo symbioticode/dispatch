@@ -691,3 +691,64 @@ rapport mais que le processus HTTP ne pouvait pas enumerer. La version 0.6.3 uti
 desormais `_work\dispatch-output` par defaut. Pour un job distant, le marqueur terminal
 du runner fait aussi autorite si le D-SIG ne peut pas etre relu localement; ce marqueur
 n'est emis qu'apres copie reussie. Aucun second DryRun distant n'a ete lance.
+
+## Sprint 1 - baselines, catalogue type et gouvernance - 2026-09-07
+
+- Travail isole dans un worktree propre base sur le GitLab canonique importe,
+  `87b06eb`; le checkout historique et sale dans `C:\TEMP\dispatch` reste intact.
+- `docs/CAPABILITY-BASELINES.md` refondu sur deux axes independants : position
+  domaine de l'operateur et position domaine de la cible. L'angle mort principal
+  reste operateur `ds.nrc.ca` vers cible `ds.nrc.ca`, reserve a dispatch-02.
+- Les deux fixtures existantes sont re-etiquetees sans reecrire leurs observations.
+  La baseline cible ds.nrc.ca indique maintenant son biais de preparation manuelle;
+  une capture post-reimage vierge est a faire lorsqu'une machine adaptee existe.
+- GitLabC depuis dispatch-01 : DNS, TCP/443 et page HTTPS disponibles. Le droit Git
+  de lecture n'a pas ete affirme car `ls-remote` demandait le gestionnaire local
+  d'identifiants. Aucun push GitLab n'a ete tente.
+- Decision winget : politique desactivee pour le cycle actif. Aucun deploiement
+  SYSTEM de bout en bout ne le valide, contrairement au staging MSI Cisco valide
+  sur deux pilotes.
+- `catalog.json` passe au schema 2 avec installateur type (`msi`, `exe`, `msix`),
+  arguments silencieux et detection parametree (`registry`, `fileVersion`, `script`).
+  Cisco et Entrust conservent leur chemin MSI; Teams valide le chemin de decision
+  EXE uniquement en DryRun et reste bloque faute d'arguments silencieux approuves.
+- DryRuns locaux PASS pour Cisco, Entrust et Teams. Methodes D-SIG observees :
+  `dry-run-msi-direct`, `dry-run-msi-direct`, `dry-run-exe-direct`; winget porte
+  explicitement `policy_disabled`.
+- `run-deploy-remote.txt` stage desormais le paquet type et son transform optionnel.
+- `run-capability-baseline-remote.txt` utilise la meme enveloppe de guillemets
+  externes que le canal de deploiement valide. Analyse syntaxique locale PASS; la
+  revalidation sur cible reste soumise a autorisation humaine explicite.
+- Le document GLAL cite par le plan n'existe pas dans le depot canonique. Aucun
+  contenu exploratoire n'a ete invente.
+- Le push URL de `origin` est neutralise localement par le protocole invalide
+  `relay-required://`; un `git push --dry-run origin` echoue avant le reseau. Le
+  fetch GitHub reste disponible. Cette barriere evite le push accidentel mais ne
+  revoque pas la cle de deploiement GitHub encore presente; cette action externe
+  reste a la charge du proprietaire du depot.
+
+## Sprint 1 - cloture autorisee - 2026-09-08
+
+- O1.6 PASS sur `NRC023496` : la sonde lecture seule a traverse PsExec avec
+  l'enveloppe de citation harmonisee. SYSTEM, FullLanguage, IEX, HTTPListener et
+  absence de winget sont stables par rapport a la capture precedente. Aucun
+  installateur n'a ete invoque.
+- Le controle ajoute rapporte GitLabC DNS/TCP443 PASS depuis cette cible.
+- O2.1 PASS : fetch reel de GitLabC `main=87b06eb` depuis dispatch-01. Les
+  tentatives initiales etaient bloquees par le helper interactif et le chemin
+  proxy; le fetch reussit avec helper desactive, PAT uniquement en memoire et
+  proxy Git neutralise pour l'appel. Aucun push GitLab.
+- O2.2 : ajout du document d'hypothese GLAL transmis; le composant reseau est
+  renomme `noeud-relais`, le mot `agent` restant reserve aux agents IA.
+- O1.7 : le proprietaire confirme que la cle write reste le canal Codex du miroir
+  GitHub. Le push URL local demeure neutralise pour prevenir un push accidentel.
+  Sequence imposee : GitLab via relais, confirmation du HEAD canonique, puis
+  miroir GitHub sur autorisation. Le critere strict de revocation n'est donc pas
+  revendique comme ferme; il est remplace par cette decision humaine explicite.
+- Convergence worktrees terminee de facon recuperable. L'ancien HEAD `3a7a051`
+  est conserve par `archive/pre-convergence-3a7a051`; les modifications locales,
+  dont le brief operateur, sont dans deux stashes nommes `pre-convergence-*`.
+  Les ACL interdisaient a Git de remplacer `server.txt`; une copie sans purge a
+  donc aligne les fichiers, puis la reference et l'index ont ete pointes vers le
+  commit Sprint 1. `C:\TEMP\dispatch` et `C:\TEMP\dispatch-sprint1` avaient le
+  meme HEAD et un status propre a la fin du controle.

@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "snapshotType": "documented_observation_not_pass_fail",
+  "date": "2026-09-07",
+  "axes": {
+    "operatorDomainPosition": "workgroup_off_domain",
+    "targetDomainPosition": "not_applicable_operator_side_test"
+  },
+  "operator": "dispatch-01",
+  "executionIdentity": "NRC0\\opencode",
+  "gitlabcReadReachability": {
+    "host": "gitlabc.nrc-cnrc.gc.ca",
+    "dnsResolved": true,
+    "tcp443Reachable": true,
+    "httpsSignInObserved": true,
+    "httpsStatus": 200,
+    "repositoryAuthorizationTested": true,
+    "repositoryFetchSucceeded": true,
+    "fetchedMain": "87b06eb45344fc4a4d3d1ccb8b8608833343d983",
+    "writeAttempted": false
+  },
+  "limitations": [
+    "The first credential-manager and proxy paths failed; the successful fetch used non-interactive in-memory PAT authentication and bypassed that proxy setting.",
+    "No resolved address is retained in this versioned fixture.",
+    "No push or other write was attempted."
+  ]
+}

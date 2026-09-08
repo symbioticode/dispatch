@@ -3,6 +3,16 @@
   "snapshotType": "documented_observation_not_pass_fail",
   "tier": 1,
   "environment": "ds.nrc.ca Legacy targets reached from off-domain dispatch-01",
+  "axes": {
+    "operatorDomainPosition": "workgroup_off_domain",
+    "targetDomainPosition": "ds.nrc.ca"
+  },
+  "preparationBias": {
+    "manualPreparationOccurredBeforeCapture": true,
+    "included": ["drivers", "Windows patches", "winget-related preparation"],
+    "representsFreshlyReimagedDefault": false,
+    "decision": "Capture a separate fresh-image baseline when a suitable machine becomes available; do not reinterpret this prepared-target evidence."
+  },
   "date": "2026-09-04",
   "targets": ["NRC023496", "NRC023437"],
   "sharedObservation": {

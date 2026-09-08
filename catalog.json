@@ -1,16 +1,24 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "deploymentPolicy": {
+    "wingetEnabled": false,
+    "reason": "Temporarily removed from the active deployment path: no end-to-end SYSTEM-context deployment has validated it, while local staging plus native installers completed two Cisco pilots. Reconsider only through a separately approved experiment."
+  },
   "apps": [
     {
       "id": "cisco-secure-client",
       "name": "Cisco Secure Client",
-      "win32": true,
-      "registryDisplayNamePattern": "Cisco Secure Client|Cisco AnyConnect Secure Mobility Client",
-      "expectedVersion": "5.1.2.42",
-      "versionMatch": "exact",
-      "wingetId": null,
-      "msiPath": "packages\\cisco-secure-client\\5.1.2.42\\cisco-secure-client-win-5.1.2.42-core-vpn-predeploy-k9.msi",
-      "methodChain": ["msiexec"],
+      "installer": {
+        "type": "msi",
+        "path": "packages\\cisco-secure-client\\5.1.2.42\\cisco-secure-client-win-5.1.2.42-core-vpn-predeploy-k9.msi",
+        "silentArgs": ["/quiet", "/norestart"]
+      },
+      "detection": {
+        "type": "registry",
+        "displayNamePattern": "Cisco Secure Client|Cisco AnyConnect Secure Mobility Client",
+        "expectedVersion": "5.1.2.42",
+        "versionMatch": "exact"
+      },
       "uiEnabled": true,
       "status": "staged-local",
       "todo": "Approved internal staging catalog confirms release 5.1.2.42 and its SHA256. The former public whiteex3/cisco source is retired and must not be used. Profile XML staging and SHA256 comparison remain a separate Cisco-specific increment after approved profile files are supplied. winget searches for Cisco Secure Client and Cisco AnyConnect returned no package on 2026-09-03."
@@ -18,14 +26,18 @@
     {
       "id": "entrust-certificate-identity",
       "name": "Entrust Certificate Agent (Windows)",
-      "win32": true,
-      "registryDisplayNamePattern": "^Entrust Certificate Agent",
-      "expectedVersion": "11.0.1.42",
-      "versionMatch": "exact",
-      "wingetId": null,
-      "msiPath": "packages\\entrust\\11.0.1.42\\ecawin64.msi",
-      "msiTransformPath": "packages\\entrust\\11.0.1.42\\NRC.mst",
-      "methodChain": ["msiexec"],
+      "installer": {
+        "type": "msi",
+        "path": "packages\\entrust\\11.0.1.42\\ecawin64.msi",
+        "transformPath": "packages\\entrust\\11.0.1.42\\NRC.mst",
+        "silentArgs": ["/quiet", "/norestart"]
+      },
+      "detection": {
+        "type": "registry",
+        "displayNamePattern": "^Entrust Certificate Agent",
+        "expectedVersion": "11.0.1.42",
+        "versionMatch": "exact"
+      },
       "uiEnabled": true,
       "status": "staged-detection-pending",
       "todo": "The NRC package, version, MSI and required NRC.mst transform are confirmed. Before real deployment, confirm the exact Uninstall DisplayName and DisplayVersion written by the MSI; the current display-name pattern follows the package catalog name but has not been observed on a target. The French language MSI is staged but is not yet part of the generic install flow. winget search returned no package on 2026-09-03."
@@ -33,13 +45,17 @@
     {
       "id": "nextcloud-desktop",
       "name": "Nextcloud Desktop",
-      "win32": true,
-      "registryDisplayNamePattern": "^Nextcloud$",
-      "expectedVersion": "33.0.5",
-      "versionMatch": "exact",
-      "wingetId": null,
-      "msiPath": "packages\\nextcloud\\33.0.5\\Nextcloud-33.0.5-x64.msi",
-      "methodChain": ["msiexec"],
+      "installer": {
+        "type": "msi",
+        "path": "packages\\nextcloud\\33.0.5\\Nextcloud-33.0.5-x64.msi",
+        "silentArgs": ["/quiet", "/norestart"]
+      },
+      "detection": {
+        "type": "registry",
+        "displayNamePattern": "^Nextcloud$",
+        "expectedVersion": "33.0.5",
+        "versionMatch": "exact"
+      },
       "uiEnabled": false,
       "status": "staged-detection-pending",
       "todo": "The approved internal package is staged, but its Uninstall DisplayName and DisplayVersion have not been observed on a managed target. Keep deployment disabled until detection and DryRun behavior are validated."
@@ -47,16 +63,20 @@
     {
       "id": "microsoft-teams",
       "name": "Microsoft Teams",
-      "win32": true,
-      "registryDisplayNamePattern": "Microsoft Teams",
-      "expectedVersion": "latest",
-      "versionMatch": "presence",
-      "wingetId": "Microsoft.Teams",
-      "packagePath": "packages\\microsoft-teams\\latest\\MSTeamsSetup.exe",
-      "methodChain": ["winget", "exe-placeholder"],
+      "installer": {
+        "type": "exe",
+        "path": "packages\\microsoft-teams\\latest\\MSTeamsSetup.exe",
+        "silentArgs": []
+      },
+      "detection": {
+        "type": "registry",
+        "displayNamePattern": "Microsoft Teams",
+        "expectedVersion": "latest",
+        "versionMatch": "presence"
+      },
       "uiEnabled": false,
-      "status": "unsupported-installer-type",
-      "todo": "The staged payload is an EXE, while deploy.txt currently implements MSI fallback only. Keep deployment disabled until an approved EXE execution and detection flow is designed and validated."
+      "status": "staged-arguments-pending",
+      "todo": "The EXE schema and DryRun decision path are supported. Keep deployment disabled until vendor-approved silent arguments and target detection are validated. No arguments are guessed here."
     }
   ]
 }

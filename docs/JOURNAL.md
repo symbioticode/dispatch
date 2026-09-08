@@ -70,3 +70,16 @@ lever `staged-detection-pending`. Planifier ensuite un premier deploiement Cisco
 - Verification distante non tronquee via JSON cible puis `Copy-Item` local.
 - Decision humaine : installation acceptee comme reussie et processus Win32 valide.
 - Aucun deploiement sur `NRC023496`; attendre une nouvelle instruction explicite.
+
+## 2026-09-07 - Sprint 1 methodologique
+
+- Baselines refondues sur les axes independants operateur/cible; biais de
+  preparation manuelle des deux cibles historiques rendu explicite.
+- Joignabilite operateur GitLabC DNS et TCP/443 observee depuis dispatch-01;
+  autorisation Git repository toujours inconnue, aucune ecriture tentee.
+- Catalogue migre au schema type version 2. Winget retire de la politique active;
+  MSI Cisco/Entrust inchanges et chemin EXE valide en DryRun uniquement.
+- DryRuns locaux Cisco, Entrust et Teams PASS; harnais UI et capture des codes de
+  sortie PASS. Aucun acces cible ni installateur reel execute.
+- Push direct `origin` neutralise dans la configuration locale. Revocation ou mise
+  en lecture seule de la cle GitHub reste une action externe.

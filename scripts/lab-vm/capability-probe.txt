@@ -81,6 +81,22 @@ if ($proxyHost) {
 }
 $winHttpOutput = @(& netsh winhttp show proxy 2>&1 | ForEach-Object { "$_" })
 
+# Operator/target-position reachability evidence. This is deliberately read-only
+# and records no resolved address. It proves DNS/TCP reachability, not repository
+# authorization and never performs a push.
+$gitLabHost = 'gitlabc.nrc-cnrc.gc.ca'
+$gitLabDnsResolved = $false
+$gitLabDnsError = $null
+$gitLabTcp443 = $false
+try {
+    $gitLabDnsResolved = [bool](@(Resolve-DnsName -Name $gitLabHost -ErrorAction Stop).Count)
+} catch {
+    $gitLabDnsError = $_.Exception.Message
+}
+if ($gitLabDnsResolved) {
+    $gitLabTcp443 = [bool](Test-NetConnection -ComputerName $gitLabHost -Port 443 -InformationLevel Quiet -WarningAction SilentlyContinue)
+}
+
 $finishedAt = (Get-Date).ToUniversalTime().ToString('o')
 $result = [ordered]@{
     schemaVersion = 1
@@ -132,6 +148,14 @@ $result = [ordered]@{
             dnsAddresses = $dnsAddresses
             dnsError = $dnsError
             tcpReachable = $tcpReachable
+        }
+        gitlabcReadReachability = [ordered]@{
+            host = $gitLabHost
+            dnsResolved = $gitLabDnsResolved
+            dnsError = $gitLabDnsError
+            tcp443Reachable = $gitLabTcp443
+            repositoryAuthorizationTested = $false
+            writeAttempted = $false
         }
     }
     psexec = [ordered]@{

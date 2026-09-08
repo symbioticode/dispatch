@@ -1,6 +1,6 @@
 # =============================================================================
-# DISPATCH - generic Win32 MSI deployment
-# Version     : 0.1.0
+# DISPATCH - typed staged application deployment
+# Version     : 0.2.0
 # Execution   : Get-Content deploy.txt -Raw | Invoke-Expression
 # Compatibility: Windows PowerShell 5.1, ASCII source, no network downloads
 # =============================================================================
@@ -54,8 +54,36 @@ function Get-DispatchInstalledApp {
     return $null
 }
 
+function Get-DispatchDetection {
+    param($Detection,[string]$Root)
+    if ($Detection.type -eq 'registry') {
+        return Get-DispatchInstalledApp -DisplayNamePattern $Detection.displayNamePattern
+    }
+    if ($Detection.type -eq 'fileVersion') {
+        $observedPath = Join-Path $Root $Detection.path
+        if (-not (Test-Path -LiteralPath $observedPath -PathType Leaf)) { return $null }
+        $item = Get-ItemProperty -LiteralPath $observedPath
+        return [pscustomobject]@{
+            DisplayName = $Detection.name
+            DisplayVersion = $item.VersionInfo.FileVersion
+            RegistryPath = $observedPath
+        }
+    }
+    if ($Detection.type -eq 'script') {
+        $scriptPath = Join-Path $Root $Detection.path
+        if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw "Detection script not found: $scriptPath" }
+        $lines = @(Get-Content -LiteralPath $scriptPath -Raw -Encoding ASCII | Invoke-Expression)
+        $versionLine = @($lines | Where-Object { $_ -match '^DISPATCH_DETECTED_VERSION=' } | Select-Object -Last 1)
+        if (-not $versionLine.Count) { return $null }
+        $version = $versionLine[0] -replace '^DISPATCH_DETECTED_VERSION=',''
+        return [pscustomobject]@{ DisplayName = $Detection.name; DisplayVersion = $version; RegistryPath = $scriptPath }
+    }
+    throw ("Unsupported detection type: {0}" -f $Detection.type)
+}
+
 function Test-DispatchVersion {
     param([string]$Observed, [string]$Expected, [string]$MatchMode)
+    if ($MatchMode -eq 'presence') { return [bool]$Observed }
     if (-not $Observed -or -not $Expected) { return $false }
     if ($MatchMode -eq 'prefix') { return $Observed -like ($Expected + '*') }
     return $Observed -eq $Expected
@@ -102,25 +130,25 @@ $machine = if ($env:DISPATCH_MACHINE) { $env:DISPATCH_MACHINE } else { $env:COMP
 $root = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
 $catalogPath = Join-Path $root 'catalog.json'
 $outputDir = if ($env:DISPATCH_OUTPUT_DIR) { $env:DISPATCH_OUTPUT_DIR } else { 'C:\Windows\TEMP' }
-$timeoutSeconds = if ($env:DISPATCH_WINGET_TIMEOUT_SECONDS -match '^\d+$') { [int]$env:DISPATCH_WINGET_TIMEOUT_SECONDS } else { 120 }
 
 if (-not $appId) { throw 'DISPATCH_APP_ID is required.' }
 if (-not (Test-Path -LiteralPath $catalogPath)) { throw "Catalog not found: $catalogPath" }
 $catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
 $app = @($catalog.apps | Where-Object { $_.id -eq $appId } | Select-Object -First 1)[0]
 if (-not $app) { throw "Unknown app id: $appId" }
-if (-not $app.win32) { throw "App is not declared win32: $appId" }
 if (-not $dryRun -and $app.status -ne 'staged-local') { throw "App is not approved for real deployment: $appId status=$($app.status)" }
 
-$expectedVersion = if ($env:DISPATCH_EXPECTED_VERSION) { $env:DISPATCH_EXPECTED_VERSION } else { $app.expectedVersion }
-$msiPath = if ($env:DISPATCH_MSI_PATH) { $env:DISPATCH_MSI_PATH } else { Join-Path $root $app.msiPath }
-$msiTransformPath = if ($app.msiTransformPath) { Join-Path $root $app.msiTransformPath } else { $null }
-$wingetId = $app.wingetId
-$displayPattern = $app.registryDisplayNamePattern
-$versionMatch = if ($app.versionMatch) { $app.versionMatch } else { 'exact' }
+$installer = $app.installer
+$detection = $app.detection
+if (-not $installer -or $installer.type -notin @('msi','exe','msix')) { throw "Unsupported or missing installer type for $appId" }
+if (-not $detection -or $detection.type -notin @('registry','fileVersion','script')) { throw "Unsupported or missing detection type for $appId" }
+$expectedVersion = if ($env:DISPATCH_EXPECTED_VERSION) { $env:DISPATCH_EXPECTED_VERSION } else { $detection.expectedVersion }
+$packagePath = Join-Path $root $installer.path
+$transformPath = if ($installer.transformPath) { Join-Path $root $installer.transformPath } else { $null }
+$versionMatch = if ($detection.versionMatch) { $detection.versionMatch } else { 'exact' }
 
 if (-not $expectedVersion) { throw "Expected version is not confirmed for $appId. Set DISPATCH_EXPECTED_VERSION only from an approved source." }
-if (-not $displayPattern) { throw "Registry display-name pattern is not configured for $appId." }
+if ($detection.type -eq 'registry' -and -not $detection.displayNamePattern) { throw "Registry display-name pattern is not configured for $appId." }
 
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 $safeAppId = $appId -replace '[^A-Za-z0-9_.-]', '_'
@@ -130,15 +158,16 @@ $processLog = Join-Path $outputDir ($baseName + '_process.log')
 
 Add-DispatchLog 'INFO' ("Start app={0} machine={1} context={2} dryRun={3}" -f $appId,$machine,$identity,$dryRun)
 Add-DispatchLog 'INFO' ("Expected version={0}" -f $expectedVersion)
+Add-DispatchLog 'INFO' ("Installer type={0}; detection type={1}; source=pre-staged" -f $installer.type,$detection.type)
 
 if ($dryRun -and $env:DISPATCH_DRYRUN_INSTALLED_VERSION) {
     $before = [pscustomobject]@{ DisplayName = $app.name; DisplayVersion = $env:DISPATCH_DRYRUN_INSTALLED_VERSION; RegistryPath = 'DRYRUN' }
 } elseif ($dryRun -and $env:DISPATCH_DRYRUN_USE_REAL_STATE -match '^(1|true|yes)$') {
-    $before = Get-DispatchInstalledApp -DisplayNamePattern $displayPattern
+    $before = Get-DispatchDetection -Detection $detection -Root $root
 } elseif ($dryRun) {
     $before = $null
 } else {
-    $before = Get-DispatchInstalledApp -DisplayNamePattern $displayPattern
+    $before = Get-DispatchDetection -Detection $detection -Root $root
 }
 
 $beforeVersion = if ($before) { $before.DisplayVersion } else { $null }
@@ -146,64 +175,47 @@ $alreadyCurrent = $before -and (Test-DispatchVersion -Observed $beforeVersion -E
 $methodUsed = 'none'
 $actionExitCode = 0
 $timedOut = $false
-$wingetAttempted = $false
-$wingetOutcome = if ($wingetId) { 'not_started' } else { 'not_configured' }
 $methodPath = 'none'
 
 if ($alreadyCurrent) {
     Add-DispatchLog 'OK' ("Already current: {0} {1}" -f $before.DisplayName,$beforeVersion)
 } elseif ($dryRun) {
-    if ($wingetId) {
-        $wingetAttempted = $true
-        $wingetOutcome = 'dry_run_would_attempt'
-        $methodUsed = 'dry-run-winget'
-        Add-DispatchLog 'DRYRUN' ("Would try winget id {0} with timeout {1}s" -f $wingetId,$timeoutSeconds)
-    } else {
-        Add-DispatchLog 'INFO' 'winget skipped: no confirmed package id.'
-    }
-    $methodPath = if ($wingetAttempted) { 'fallback_after_winget' } else { 'direct_no_winget_id' }
-    $methodUsed = if ($wingetAttempted) { 'dry-run-msiexec-fallback' } else { 'dry-run-msiexec-direct' }
-    Add-DispatchLog 'DRYRUN' ("Would run msiexec against pre-staged path {0}" -f $msiPath)
-    if ($msiTransformPath) { Add-DispatchLog 'DRYRUN' ("Would use pre-staged MSI transform {0}" -f $msiTransformPath) }
+    $methodPath = 'direct_staged_package'
+    $methodUsed = 'dry-run-' + $installer.type + '-direct'
+    Add-DispatchLog 'INFO' 'winget disabled by deployment policy; using the pre-staged package path.'
+    Add-DispatchLog 'DRYRUN' ("Would run installer type {0} against pre-staged path {1}" -f $installer.type,$packagePath)
+    if ($transformPath) { Add-DispatchLog 'DRYRUN' ("Would use pre-staged MSI transform {0}" -f $transformPath) }
+    if (@($installer.silentArgs).Count) { Add-DispatchLog 'DRYRUN' ("Would pass catalog silent arguments: {0}" -f (@($installer.silentArgs) -join ' ')) }
 } else {
-    $wingetSucceeded = $false
-    if ($wingetId) {
-        $wingetCommand = Get-Command winget -ErrorAction SilentlyContinue
-        if ($wingetCommand) {
-            $wingetAttempted = $true
-            Add-DispatchLog 'INFO' ("Trying winget id {0}" -f $wingetId)
-            $wingetArgs = @('install','--id',$wingetId,'--exact','--silent','--accept-package-agreements','--accept-source-agreements','--disable-interactivity')
-            $wingetResult = Invoke-DispatchProcessWithTimeout -FilePath $wingetCommand.Source -ArgumentList $wingetArgs -TimeoutSeconds $timeoutSeconds -LogPath $processLog
-            $timedOut = $wingetResult.TimedOut
-            $actionExitCode = $wingetResult.ExitCode
-            $wingetSucceeded = (-not $timedOut) -and ($actionExitCode -eq 0)
-            if ($wingetSucceeded) { $wingetOutcome = 'success'; $methodUsed = 'winget'; $methodPath = 'winget'; Add-DispatchLog 'OK' 'winget returned exit code 0.' }
-            elseif ($timedOut) { $wingetOutcome = 'timeout'; Add-DispatchLog 'WARN' 'winget timed out; falling back to pre-staged MSI.' }
-            else { $wingetOutcome = 'failed'; Add-DispatchLog 'WARN' ("winget failed with exit code {0}; falling back to pre-staged MSI." -f $actionExitCode) }
-        } else {
-            $wingetOutcome = 'command_unavailable'
-            Add-DispatchLog 'WARN' 'winget is not resolved; falling back to pre-staged MSI.'
+    if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Pre-staged package not found: $packagePath" }
+    if ($transformPath -and -not (Test-Path -LiteralPath $transformPath -PathType Leaf)) { throw "Pre-staged MSI transform not found: $transformPath" }
+    Add-DispatchLog 'INFO' 'winget disabled by deployment policy; using the pre-staged package path.'
+    Add-DispatchLog 'INFO' ("Installing pre-staged {0}: {1}" -f $installer.type,$packagePath)
+    $arguments = @($installer.silentArgs)
+    if ($installer.type -eq 'msi') {
+        $filePath = 'msiexec.exe'
+        $arguments = @('/i',('"' + $packagePath + '"')) + $arguments
+        if ($transformPath) {
+            $arguments += ('TRANSFORMS="{0}"' -f $transformPath)
+            Add-DispatchLog 'INFO' ("Using pre-staged MSI transform: {0}" -f $transformPath)
         }
+    } elseif ($installer.type -eq 'exe') {
+        $filePath = $packagePath
+        if (-not $arguments.Count) { throw 'Real EXE deployment requires confirmed silentArgs in catalog.json.' }
     } else {
-        Add-DispatchLog 'INFO' 'winget skipped: no confirmed package id.'
+        throw 'Real MSIX deployment is not implemented; keep this app unapproved.'
     }
-    if (-not $wingetSucceeded) {
-        if (-not (Test-Path -LiteralPath $msiPath -PathType Leaf)) { throw "Pre-staged MSI not found: $msiPath" }
-        if ($msiTransformPath -and -not (Test-Path -LiteralPath $msiTransformPath -PathType Leaf)) { throw "Pre-staged MSI transform not found: $msiTransformPath" }
-        Add-DispatchLog 'INFO' ("Installing pre-staged MSI: {0}" -f $msiPath)
-        $msiArgs = @('/i',('"' + $msiPath + '"'),'/quiet','/norestart')
-        if ($msiTransformPath) {
-            $msiArgs += ('TRANSFORMS="{0}"' -f $msiTransformPath)
-            Add-DispatchLog 'INFO' ("Using pre-staged MSI transform: {0}" -f $msiTransformPath)
-        }
-        $msiResult = Invoke-DispatchProcessAndCaptureExitCode -FilePath 'msiexec.exe' -ArgumentList $msiArgs -LogPath $processLog
-        $timedOut = $msiResult.TimedOut
-        $actionExitCode = $msiResult.ExitCode
-        $methodPath = if ($wingetAttempted -or $wingetId) { 'fallback_after_winget' } else { 'direct_no_winget_id' }
-        $methodUsed = if ($methodPath -eq 'direct_no_winget_id') { 'msiexec-direct' } else { 'msiexec-fallback' }
-        if ($timedOut) { Add-DispatchLog 'ERROR' 'msiexec timed out.' }
-        elseif ($actionExitCode -in @(0,1641,3010)) { Add-DispatchLog 'OK' ("msiexec accepted exit code {0}." -f $actionExitCode) }
-        else { Add-DispatchLog 'ERROR' ("msiexec failed with exit code {0}." -f $actionExitCode) }
+    $installResult = Invoke-DispatchProcessAndCaptureExitCode -FilePath $filePath -ArgumentList $arguments -LogPath $processLog
+    $timedOut = $installResult.TimedOut
+    $actionExitCode = $installResult.ExitCode
+    $methodPath = 'direct_staged_package'
+    $methodUsed = $installer.type + '-direct'
+    if ($timedOut) { Add-DispatchLog 'ERROR' ("{0} installer timed out." -f $installer.type) }
+    elseif ($installer.type -eq 'msi' -and $actionExitCode -in @(0,1641,3010)) {
+        Add-DispatchLog 'OK' ("msiexec accepted exit code {0}." -f $actionExitCode)
+    } else {
+        if ($actionExitCode -eq 0) { Add-DispatchLog 'OK' ("{0} installer returned exit code 0." -f $installer.type) }
+        else { Add-DispatchLog 'ERROR' ("{0} installer failed with exit code {1}." -f $installer.type,$actionExitCode) }
     }
 }
 
@@ -212,7 +224,7 @@ if ($dryRun -and -not $alreadyCurrent) {
 } elseif ($alreadyCurrent) {
     $after = $before
 } else {
-    $after = Get-DispatchInstalledApp -DisplayNamePattern $displayPattern
+    $after = Get-DispatchDetection -Detection $detection -Root $root
 }
 $afterVersion = if ($after) { $after.DisplayVersion } else { $null }
 $verified = $after -and (Test-DispatchVersion -Observed $afterVersion -Expected $expectedVersion -MatchMode $versionMatch)
@@ -230,7 +242,7 @@ $label = if ($score -ge 85) { 'EXCELLENT' } elseif ($score -ge 60) { 'GOOD' } el
 $flags = @('WIN32_COVERAGE_TODO')
 if ($dryRun) { $flags += 'DRY_RUN' }
 if ($timedOut) { $flags += 'METHOD_TIMEOUT' }
-if (-not $wingetId) { $flags += 'WINGET_NOT_CONFIGURED' }
+$flags += 'WINGET_POLICY_DISABLED'
 $flagJson = @($flags | ForEach-Object { '"' + (ConvertTo-DispatchJsonString $_) + '"' }) -join ','
 
 $jsonLines = @(
@@ -255,8 +267,10 @@ $jsonLines = @(
     '  "meta": {',
     ('    "method_used": "{0}",' -f (ConvertTo-DispatchJsonString $methodUsed)),
     ('    "method_path": "{0}",' -f (ConvertTo-DispatchJsonString $methodPath)),
-    ('    "winget_attempted": {0},' -f ($(if ($wingetAttempted) { 'true' } else { 'false' }))),
-    ('    "winget_outcome": "{0}",' -f (ConvertTo-DispatchJsonString $wingetOutcome)),
+    '    "winget_attempted": false,',
+    '    "winget_outcome": "policy_disabled",',
+    ('    "installer_type": "{0}",' -f (ConvertTo-DispatchJsonString $installer.type)),
+    ('    "detection_type": "{0}",' -f (ConvertTo-DispatchJsonString $detection.type)),
     '    "last_known_good_method": "unknown",',
     ('    "execution_context": "{0}",' -f (ConvertTo-DispatchJsonString $identity)),
     ('    "clm_active": {0},' -f ($(if ($ExecutionContext.SessionState.LanguageMode -eq 'ConstrainedLanguage') { 'true' } else { 'false' }))),

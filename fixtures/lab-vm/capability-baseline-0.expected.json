@@ -1,6 +1,10 @@
 {
   "schemaVersion": 1,
   "snapshotType": "documented_observation_not_pass_fail",
+  "axes": {
+    "operatorDomainPosition": "workgroup_off_domain",
+    "targetDomainPosition": "same_local_workgroup_host"
+  },
   "_documentation": {
     "baseline": "Tier 0 is dispatch-01 in WORKGROUP, before any domain policy is applied.",
     "execution": "The probe ran interactively as the local opencode administrator, not SYSTEM.",
