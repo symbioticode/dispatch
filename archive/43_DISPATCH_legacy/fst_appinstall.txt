@@ -1,0 +1,532 @@
+<#
+.SYNOPSIS
+    FST - Generic Store App Install/Upgrade v1.0
+.DESCRIPTION
+    Script generique parametre pour installer/mettre a jour n'importe quelle
+    application Microsoft Store sur un poste NRC gere.
+
+    PARAMETRES A MODIFIER SELON L'APP CIBLE (Section CONFIG ci-dessous):
+      $AppPackageName  : Nom du package AppX  (ex: Microsoft.WindowsAlarms)
+      $AppStoreId      : ID Store / winget     (ex: 9WZDNCRFJ3PR)
+      $AppFriendlyName : Nom affiche dans logs  (ex: MS Clock)
+      $AppMsixFilter   : Filtre nom fichier     (ex: WindowsAlarms)
+      $ReportPrefix    : Prefixe rapport HTML   (ex: FST_Clock)
+
+    METHODES (ordre d'execution):
+      Methode 1 : Add-AppxPackage depuis msixbundle pre-stage + dependances X64
+      Methode 2 : winget upgrade/install (cherche exe hors PATH via Get-ChildItem)
+      Methode 3 : Re-register AppX existant (dernier recours)
+
+    PRE-REQUIS DE STAGING (depuis poste technicien):
+      winget download <AppStoreId> --download-directory .\msix_stage\
+      xcopy /Y msix_stage\*.msixbundle \\TARGET\C$\support\fstinstall\
+      xcopy /Y msix_stage\Dependencies\*X64* \\TARGET\C$\support\fstinstall\Dependencies\
+
+    EXECUTION:
+      Via BeyondTrust ou RDP avec compte admin (PAS SYSTEM / PAS PsExec -s)
+      Get-Content 'C:\support\fstinstall\fst_appinstall.txt' -Raw | Invoke-Expression
+
+    IMPORTANT - LECONS APPRISES (Mars 2026, NRC):
+      - Add-AppxPackage BLOQUE sous SYSTEM (PsExec -s) -- Windows platform restriction
+      - winget absent du PATH SYSTEM -- cherche via Get-ChildItem WindowsApps
+      - CLM bloque .Substring / .Length -- utiliser pipelines PS 5.1 uniquement
+      - Carbon Black bloque subprocess powershell.exe non signes
+      - store.rg-adguard.net bloque par proxy NRC -- pre-staging obligatoire
+      - Get-AppxPackage retourne version package (ex: 1.0.75.0), pas version app
+        La version app reelle se lit dans AppXManifest.xml (ex: 11.2512.0.0)
+      - winget source msstore bloque pour comptes admin (GPO NRC)
+        --> utiliser source winget (pas msstore) ou Add-AppxPackage
+
+.NOTES
+    CLM-safe, Carbon Black-safe, PS 5.1, ASCII pur
+    Zero .Substring / .Length / methodes string en CLM
+    winget via Start-Process -Wait -PassThru (CLM-safe)
+    Requires: Run as Administrator (compte admin avec profil, pas SYSTEM)
+    Author: FST Team
+    Version: 1.0
+#>
+#Requires -RunAsAdministrator
+#Requires -Version 5.1
+
+Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction SilentlyContinue
+
+# ============================================================
+# CONFIG -- MODIFIER CES VALEURS SELON L'APP CIBLE
+# ============================================================
+$AppPackageName  = "Microsoft.WindowsAlarms"
+$AppStoreId      = "9WZDNCRFJ3PR"
+$AppFriendlyName = "MS Clock"
+$AppMsixFilter   = "WindowsAlarms"   # filtre sur nom fichier .msixbundle dans stageDir
+$ReportPrefix    = "FST_App"
+
+# Chemins de staging (ne pas modifier sauf besoin specifique)
+$stageDir = "C:\support\fstinstall"
+$depsDir  = "C:\support\fstinstall\Dependencies"
+
+# ============================================================
+# INIT
+# ============================================================
+$stamp      = Get-Date -Format 'yyyyMMdd_HHmmss'
+$reportPath = "C:\Windows\TEMP\${ReportPrefix}_${stamp}.html"
+$logPath    = "C:\Windows\TEMP\${ReportPrefix}_${stamp}.log"
+
+$compName = $env:COMPUTERNAME
+try {
+    $reg   = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction Stop
+    $osVer = if ($reg.DisplayVersion) {
+        "Windows $($reg.CurrentMajorVersionNumber) $($reg.EditionID) $($reg.DisplayVersion)"
+    } else { $reg.ProductName }
+} catch { $osVer = "Unknown" }
+
+$clm = ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage')
+
+# ============================================================
+# LOGGING -- CLM-safe (zero methodes string)
+# ============================================================
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $ts  = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $msg = "[$ts] [$Level] $Message"
+    switch ($Level) {
+        "INFO"    { Write-Host $msg -ForegroundColor Cyan }
+        "WARNING" { Write-Host $msg -ForegroundColor Yellow }
+        "ERROR"   { Write-Host $msg -ForegroundColor Red }
+        "SUCCESS" { Write-Host $msg -ForegroundColor Green }
+    }
+    Add-Content -Path $logPath -Value $msg -ErrorAction SilentlyContinue
+}
+
+# ============================================================
+# HELPER : version app reelle depuis AppXManifest.xml
+# Retourne la version affichee dans "About" (ex: 11.2512.0.0)
+# et non la version package AppX (ex: 1.0.75.0)
+# ============================================================
+function Get-AppVersion {
+    param([string]$PackageName)
+    try {
+        $pkg = Get-AppxPackage -Name $PackageName -AllUsers -ErrorAction SilentlyContinue |
+               Select-Object -First 1
+        if ($null -ne $pkg) {
+            $manifest = Join-Path $pkg.InstallLocation "AppXManifest.xml"
+            if (Test-Path $manifest) {
+                $xml = [xml](Get-Content $manifest -ErrorAction Stop)
+                return $xml.Package.Identity.Version
+            }
+            # Fallback: version package si manifest illisible
+            return [string]$pkg.Version
+        }
+        return "Not installed"
+    } catch { return "Unknown" }
+}
+
+# ============================================================
+# HELPER : localise winget.exe meme absent du PATH SYSTEM
+# Utilise Get-ChildItem (resout les globs -- Test-Path ne resout pas les globs)
+# ============================================================
+function Find-Winget {
+    # 1. PATH standard (fonctionne sous user interactif)
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) { return $cmd.Source }
+
+    # 2. WindowsApps -- Get-ChildItem resout le glob Microsoft.DesktopAppInstaller_*
+    $appInstaller = Get-ChildItem "C:\Program Files\WindowsApps" `
+        -Filter "Microsoft.DesktopAppInstaller_*" `
+        -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Select-Object -First 1
+    if ($null -ne $appInstaller) {
+        $candidate = Join-Path $appInstaller.FullName "winget.exe"
+        if (Test-Path $candidate) { return $candidate }
+    }
+
+    # 3. Profils utilisateurs (winget installe per-user sous dingareasa, pas SYSTEM)
+    $profiles = Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notmatch "^(Public|Default|All Users|Default User)$" }
+    foreach ($p in $profiles) {
+        $candidate = Join-Path $p.FullName "AppData\Local\Microsoft\WindowsApps\winget.exe"
+        if (Test-Path $candidate -ErrorAction SilentlyContinue) { return $candidate }
+    }
+
+    return $null
+}
+
+# ============================================================
+# HELPER : installe les dependances X64 dans le bon ordre
+# Ordre valide: VCLibs -> NET.Framework -> NET.Runtime -> UI.Xaml -> WindowsAppRuntime
+# CLM-safe: pipeline uniquement, pas de methodes
+# ============================================================
+function Install-Dependencies {
+    param([string]$DepsPath)
+    if (-not (Test-Path $DepsPath)) {
+        Write-Log "Dossier dependances introuvable: $DepsPath" "WARNING"
+        return
+    }
+    Write-Log "Installation des dependances X64 depuis $DepsPath ..." "INFO"
+
+    $depPatterns = @(
+        "*VCLibs*X64*",
+        "*NET.Native.Framework*X64*",
+        "*NET.Native.Runtime*X64*",
+        "*UI.Xaml*X64*",
+        "*WindowsAppRuntime*X64*"
+    )
+    foreach ($pattern in $depPatterns) {
+        $depFile = Get-ChildItem $DepsPath -Filter $pattern -ErrorAction SilentlyContinue |
+                   Sort-Object Name -Descending |
+                   Select-Object -First 1
+        if ($null -ne $depFile) {
+            Write-Log "Dep: $($depFile.Name)" "INFO"
+            try {
+                Add-AppxPackage -Path $depFile.FullName -ErrorAction SilentlyContinue
+                Write-Log "Dep OK: $($depFile.Name)" "INFO"
+            } catch {
+                Write-Log "Dep warning $($depFile.Name): $($_.Exception.Message)" "WARNING"
+            }
+        }
+    }
+}
+
+# ============================================================
+# ETAT INITIAL
+# ============================================================
+$vBefore = Get-AppVersion -PackageName $AppPackageName
+Write-Log "=== FST App Install/Upgrade v1.0 -- $AppFriendlyName ===" "INFO"
+Write-Log "Package: $AppPackageName | StoreID: $AppStoreId" "INFO"
+Write-Log "Machine: $compName | OS: $osVer | CLM: $clm" "INFO"
+Write-Log "User: $env:USERNAME" "INFO"
+Write-Log "Version avant: $vBefore" "INFO"
+
+# Avertissement explicite si execution sous SYSTEM
+if ($env:USERNAME -match '\$$' -or $env:USERNAME -eq "SYSTEM") {
+    Write-Log "ATTENTION: execution sous SYSTEM. Add-AppxPackage Store sera bloque." "WARNING"
+    Write-Log "Relancer via BeyondTrust ou: PsExec64.exe \\$compName -h -u DOMAIN\admin.compte -p pwd powershell.exe ..." "WARNING"
+}
+
+$installStatus   = "Not Attempted"
+$installDetails  = @()
+$methodUsed      = "none"
+$provisionStatus = "Not Attempted"
+
+# ============================================================
+# METHODE 1 : Add-AppxPackage depuis msixbundle pre-stage
+#
+# Prioritaire sur winget car:
+#   - Fonctionne sans acces Store/reseau
+#   - Contoure le blocage GPO Store pour comptes admin
+#   - Version precise et verifiee avant deploiement
+# ============================================================
+Write-Log "--- Methode 1: Add-AppxPackage msixbundle pre-stage ---" "INFO"
+
+$msixFile = $null
+if (Test-Path $stageDir) {
+    $msixFile = Get-ChildItem $stageDir -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match $AppMsixFilter -and
+                               $_.Extension -match "\.(msix|msixbundle|appxbundle)$" } |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+}
+
+if ($null -ne $msixFile) {
+    Write-Log "MSIX trouve: $($msixFile.FullName)" "INFO"
+
+    if (Test-Path $depsDir) {
+        Install-Dependencies -DepsPath $depsDir
+    } else {
+        Write-Log "Pas de dossier Dependencies -- tentative sans dependances" "WARNING"
+    }
+
+    # Fermer les instances en cours pour eviter 0x80073D02
+    Write-Log "Fermeture des instances de l'app en cours..." "INFO"
+    Get-Process | Where-Object { $_.MainWindowTitle -match $AppMsixFilter -or
+                                  $_.Name -match $AppMsixFilter } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+
+    try {
+        Write-Log "Add-AppxPackage: $($msixFile.Name) ..." "INFO"
+        Add-AppxPackage -Path $msixFile.FullName -ForceApplicationShutdown -ErrorAction Stop
+        Write-Log "Add-AppxPackage: OK" "SUCCESS"
+        $installStatus  = "Success"
+        $installDetails += "Methode 1 OK: Add-AppxPackage $($msixFile.Name)"
+        $methodUsed      = "appx-staged"
+    } catch {
+        $errMsg = $_.Exception.Message
+        $installDetails += "Methode 1 echec: $errMsg"
+        Write-Log "Methode 1 echec: $errMsg" "WARNING"
+
+        if ($errMsg -match "Local System account is not allowed") {
+            Write-Log "BLOQUE SYSTEM: Add-AppxPackage interdit sous SYSTEM." "ERROR"
+            Write-Log "Solution: BeyondTrust ou PsExec sans -s avec -u domain\admin" "ERROR"
+            $installDetails += "BLOQUE SYSTEME -- relancer avec compte admin interactif (pas PsExec -s)"
+            $installStatus = "Failed-SystemAccount"
+        }
+    }
+} else {
+    $installDetails += "Methode 1: aucun .msixbundle ($AppMsixFilter) dans $stageDir"
+    Write-Log "Aucun msixbundle $AppMsixFilter dans $stageDir" "WARNING"
+    Write-Log "Pre-staging requis:" "INFO"
+    Write-Log "  winget download $AppStoreId --download-directory .\msix_stage\" "INFO"
+    Write-Log "  xcopy /Y msix_stage\*.msixbundle \\$compName\C$\support\fstinstall\" "INFO"
+    Write-Log "  xcopy /Y msix_stage\Dependencies\*X64* \\$compName\C$\support\fstinstall\Dependencies\" "INFO"
+}
+
+# ============================================================
+# METHODE 2 : winget upgrade puis install
+# Utilise Start-Process (CLM-safe) -- pas d'invocation directe avec & en CLM
+# Cherche winget via Get-ChildItem car Test-Path ne resout pas les globs
+# ============================================================
+if ($installStatus -ne "Success" -and $installStatus -ne "Failed-SystemAccount") {
+    Write-Log "--- Methode 2: winget upgrade/install ---" "INFO"
+
+    $wingetExe = Find-Winget
+    if ($null -ne $wingetExe) {
+        Write-Log "winget trouve: $wingetExe" "INFO"
+
+        # Reset sources (corrige 0x8a15000f -- source corrompue sous compte admin)
+        # Start-Process CLM-safe; pas de & $wingetExe avec .Substring autour
+        try {
+            $procReset = Start-Process $wingetExe `
+                -ArgumentList "source","reset","--force" `
+                -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            Write-Log "Source reset exit: $($procReset.ExitCode)" "INFO"
+            Start-Sleep -Seconds 3
+        } catch {
+            Write-Log "Source reset warning: $($_.Exception.Message)" "WARNING"
+        }
+
+        # Tentative 1: upgrade (si deja installe)
+        try {
+            Write-Log "winget upgrade $AppStoreId ..." "INFO"
+            $procUpgrade = Start-Process $wingetExe `
+                -ArgumentList "upgrade",$AppStoreId,"--silent",
+                               "--accept-package-agreements","--accept-source-agreements" `
+                -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            Write-Log "winget upgrade exit: $($procUpgrade.ExitCode)" "INFO"
+
+            if ($procUpgrade.ExitCode -eq 0) {
+                $installStatus  = "Success"
+                $installDetails += "Methode 2 OK: winget upgrade $AppStoreId (exit 0)"
+                $methodUsed      = "winget-upgrade"
+            } elseif ($procUpgrade.ExitCode -eq -1978335189) {
+                # 0x8A150031 = already up to date
+                Write-Log "Deja a jour (0x8A150031)" "INFO"
+                $installStatus  = "Success"
+                $installDetails += "Methode 2: deja a jour (winget exit 0x8A150031)"
+                $methodUsed      = "winget-uptodate"
+            } else {
+                # Tentative 2: install depuis source winget (pas msstore -- bloque GPO admin)
+                Write-Log "winget upgrade echoue (exit $($procUpgrade.ExitCode)) -- tentative install --source winget ..." "WARNING"
+                $procInstall = Start-Process $wingetExe `
+                    -ArgumentList "install",$AppPackageName,"--silent",
+                                   "--accept-package-agreements","--accept-source-agreements",
+                                   "--source","winget" `
+                    -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+                Write-Log "winget install exit: $($procInstall.ExitCode)" "INFO"
+
+                if ($procInstall.ExitCode -eq 0) {
+                    $installStatus  = "Success"
+                    $installDetails += "Methode 2 OK: winget install --source winget (exit 0)"
+                    $methodUsed      = "winget-install"
+                } else {
+                    $installDetails += "Methode 2: winget install exit $($procInstall.ExitCode)"
+                    Write-Log "Methode 2 echouee" "WARNING"
+                }
+            }
+        } catch {
+            $installDetails += "Methode 2 exception: $($_.Exception.Message)"
+            Write-Log "Methode 2 exception: $($_.Exception.Message)" "WARNING"
+        }
+    } else {
+        $installDetails += "Methode 2: winget.exe introuvable (PATH + WindowsApps + profils)"
+        Write-Log "winget introuvable -- methode 2 skipped" "WARNING"
+    }
+}
+
+# ============================================================
+# METHODE 3 : Re-register AppX existant
+# Utile si l'app est presente mais cassee / inaccessible au user courant
+# Note: bloque aussi sous SYSTEM pour les apps Store -- guard ci-dessus
+# ============================================================
+if ($installStatus -ne "Success" -and $installStatus -ne "Failed-SystemAccount") {
+    Write-Log "--- Methode 3: Re-register AppX existant ---" "INFO"
+    try {
+        $existingPkg = Get-AppxPackage -Name $AppPackageName -AllUsers -ErrorAction SilentlyContinue |
+                       Select-Object -First 1
+        if ($null -ne $existingPkg) {
+            $manifest = Join-Path $existingPkg.InstallLocation "AppXManifest.xml"
+            if (Test-Path $manifest) {
+                Write-Log "Re-register: $manifest" "INFO"
+                Add-AppxPackage -DisableDevelopmentMode -Register $manifest -ErrorAction Stop
+                Write-Log "Re-register OK" "SUCCESS"
+                $installStatus  = "Success"
+                $installDetails += "Methode 3 OK: re-register depuis $manifest"
+                $methodUsed      = "appx-reregister"
+            } else {
+                $installDetails += "Methode 3: AppXManifest.xml absent dans $($existingPkg.InstallLocation)"
+                Write-Log "AppXManifest.xml absent" "WARNING"
+            }
+        } else {
+            $installDetails += "Methode 3: aucun package $AppPackageName existant a re-enregistrer"
+            Write-Log "Aucun package existant" "WARNING"
+        }
+    } catch {
+        $installDetails += "Methode 3 echec: $($_.Exception.Message)"
+        Write-Log "Methode 3 echec: $($_.Exception.Message)" "WARNING"
+    }
+}
+
+# ============================================================
+# PROVISIONING TOUS USERS (si MSIX stage disponible)
+# Rend l'app disponible aux futurs logons et utilisateurs existants
+# Lecon apprise: Add-AppxPackage seul installe per-user seulement
+# ============================================================
+if ($installStatus -eq "Success" -and $methodUsed -eq "appx-staged") {
+    Write-Log "--- Provisioning AllUsers (Add-AppxProvisionedPackage) ---" "INFO"
+    $msixForProv = Get-ChildItem $stageDir -ErrorAction SilentlyContinue |
+                   Where-Object { $_.Name -match $AppMsixFilter -and
+                                  $_.Extension -match "\.(msix|msixbundle|appxbundle)$" } |
+                   Sort-Object LastWriteTime -Descending |
+                   Select-Object -First 1
+    if ($null -ne $msixForProv) {
+        try {
+            Add-AppxProvisionedPackage `
+                -Online `
+                -PackagePath $msixForProv.FullName `
+                -SkipLicense `
+                -ErrorAction Stop | Out-Null
+            $provisionStatus = "Success"
+            $installDetails += "Provisioning OK: Add-AppxProvisionedPackage (tous les utilisateurs)"
+            Write-Log "Provisioning AllUsers: OK" "SUCCESS"
+        } catch {
+            $provisionStatus = "Failed"
+            $installDetails += "Provisioning echec: $($_.Exception.Message)"
+            Write-Log "Provisioning echec: $($_.Exception.Message)" "WARNING"
+            Write-Log "Les utilisateurs existants peuvent ne pas voir la MAJ avant reconnexion" "WARNING"
+        }
+    } else {
+        $provisionStatus = "Skipped - MSIX introuvable"
+        $installDetails += "Provisioning skipped: MSIX non disponible pour provisioning"
+    }
+} elseif ($installStatus -eq "Success") {
+    $provisionStatus = "Skipped - winget/reregister (pas de MSIX local)"
+    $installDetails += "Provisioning skipped: methode $methodUsed ne supporte pas le provisioning automatique"
+}
+
+# ============================================================
+# ETAT FINAL
+# ============================================================
+$vAfter = Get-AppVersion -PackageName $AppPackageName
+Write-Log "Version avant: $vBefore | Version apres: $vAfter" "INFO"
+
+if ($installStatus -ne "Success") {
+    if ($installStatus -ne "Failed-SystemAccount") { $installStatus = "Failed" }
+    Write-Log "Statut: $installStatus | Methode: $methodUsed" "ERROR"
+} else {
+    Write-Log "Statut: $installStatus | Methode: $methodUsed | Provisioning: $provisionStatus" "SUCCESS"
+}
+
+# ============================================================
+# RAPPORT HTML
+# ============================================================
+$statusColor = switch ($installStatus) {
+    "Success"              { "#2e8b57" }
+    "Failed-SystemAccount" { "#dc3545" }
+    default                { "#dc3545" }
+}
+$provisionColor = switch ($provisionStatus) {
+    "Success"  { "#2e8b57" }
+    "Not Attempted" { "#6c757d" }
+    default    { "#ff8c00" }
+}
+
+$detailRows = ""
+foreach ($d in $installDetails) { $detailRows += "<li>$d</li>" }
+
+$reportDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+
+$systemBlock = ""
+if ($installStatus -eq "Failed-SystemAccount") {
+    $systemBlock = @"
+<div style='background:#fff3cd;border:1px solid #ffc107;padding:12px;border-radius:5px;margin-top:16px'>
+<b>CAUSE: execution sous SYSTEM (PsExec -s)</b><br>
+Add-AppxPackage Store est interdit sous SYSTEM -- restriction Windows, pas GPO.<br><br>
+<b>Solution:</b><br>
+Option A (BeyondTrust/RDP): ouvrir PowerShell admin sur la machine cible et relancer.<br>
+Option B (PsExec avec compte user):<br>
+<code>PsExec64.exe \\$compName -h -u DOMAIN\admin.compte -p MotDePasse powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Content 'C:\support\fstinstall\fst_appinstall.txt' -Raw | Invoke-Expression"</code>
+</div>
+"@
+}
+
+$stagingBlock = ""
+if ($installStatus -eq "Failed" -and ($methodUsed -eq "none" -or $installDetails -match "aucun .msixbundle")) {
+    $stagingBlock = @"
+<div style='background:#fff3cd;border:1px solid #ffc107;padding:12px;border-radius:5px;margin-top:16px'>
+<b>MSIX non trouve dans $stageDir -- pre-staging requis:</b><br>
+<code>winget download $AppStoreId --download-directory .\msix_stage\</code><br>
+<code>xcopy /Y msix_stage\*.msixbundle \\$compName\C$\support\fstinstall\</code><br>
+<code>xcopy /Y msix_stage\Dependencies\*X64* \\$compName\C$\support\fstinstall\Dependencies\</code><br>
+Puis relancer ce script via BeyondTrust ou RDP.
+</div>
+"@
+}
+
+$html = @"
+<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+<title>FST App Install - $compName</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:960px;margin:0 auto;padding:20px;color:#333}
+h1{color:#0066cc;border-bottom:2px solid #0066cc;padding-bottom:8px}
+h2{color:#0066cc;font-size:1em;margin-top:20px}
+.info{background:#f5f5f5;border:1px solid #ddd;padding:12px;border-radius:5px;margin-bottom:16px;font-size:14px}
+.status{font-size:1.3em;font-weight:bold;padding:12px;border-radius:5px;border:1px solid #ddd;margin-bottom:8px}
+.provision{font-size:1em;font-weight:bold;padding:10px;border-radius:5px;border:1px solid #ddd;margin-bottom:16px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 12px;border:1px solid #ddd;vertical-align:top}
+th{background:#e8eef5;color:#0066cc}
+tr:nth-child(even){background:#f9f9f9}
+ul{margin:4px 0;padding-left:18px}
+code{background:#f0f0f0;padding:2px 6px;border-radius:3px;font-size:12px;word-break:break-all}
+.note{background:#e8f0fe;border:1px solid #4a90d9;padding:10px;border-radius:5px;margin-top:12px;font-size:13px}
+</style></head><body>
+<h1>FST -- App Install/Upgrade Report v1.0</h1>
+<div class="info">
+<b>Machine:</b> $compName &nbsp;|&nbsp;
+<b>OS:</b> $osVer &nbsp;|&nbsp;
+<b>CLM:</b> $clm &nbsp;|&nbsp;
+<b>User:</b> $env:USERNAME &nbsp;|&nbsp;
+<b>Date:</b> $reportDate
+</div>
+<div class="status" style="color:$statusColor">
+Install Status: $installStatus &nbsp;|&nbsp; Methode: $methodUsed
+</div>
+<div class="provision" style="color:$provisionColor">
+Provisioning (tous les utilisateurs): $provisionStatus
+</div>
+<table>
+<tr><th>Champ</th><th>Valeur</th></tr>
+<tr><td>Application</td><td>$AppFriendlyName</td></tr>
+<tr><td>Package name</td><td>$AppPackageName</td></tr>
+<tr><td>Store ID</td><td>$AppStoreId</td></tr>
+<tr><td>Version avant</td><td>$vBefore</td></tr>
+<tr><td>Version apres</td><td>$vAfter</td></tr>
+<tr><td>Details</td><td><ul>$detailRows</ul></td></tr>
+</table>
+<div class="note">
+Version lue depuis AppXManifest.xml (version app reelle affichee dans About).<br>
+La version package AppX (Get-AppxPackage) peut differer -- ex: package 1.0.75.0 = app 11.2512.0.0.
+</div>
+$systemBlock
+$stagingBlock
+</body></html>
+"@
+
+try {
+    Set-Content -Path $reportPath -Value $html -Encoding UTF8 -ErrorAction Stop
+    Write-Log "Rapport: $reportPath" "SUCCESS"
+} catch {
+    Write-Log "Rapport write failed: $($_.Exception.Message)" "WARNING"
+}
+
+Write-Host "`nRapport: $reportPath" -ForegroundColor Green
+Write-Host "Log:     $logPath" -ForegroundColor Green

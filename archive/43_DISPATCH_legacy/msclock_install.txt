@@ -1,0 +1,361 @@
+<#
+.SYNOPSIS
+    FST - MS Clock Install/Upgrade v2.0
+.DESCRIPTION
+    CLM-safe: zero methodes string (.Substring interdit en CLM)
+    Methode 1 : Add-AppxPackage depuis msixbundle pre-stage (+ dependances)
+    Methode 2 : winget upgrade (cherche exe hors PATH via Get-ChildItem)
+    Methode 3 : Re-register AppX existant
+    IMPORTANT: Ne pas executer sous SYSTEM (-s). Utiliser un compte admin avec profil.
+    Commande PsExec: PsExec64.exe \\machine -h -u DOMAIN\admin -p pwd powershell.exe ...
+.NOTES
+    CLM-safe, Carbon Black-safe, PS 5.1, ASCII pur, zero .Substring/.Length en CLM
+    Requires: Run as Administrator (pas SYSTEM)
+#>
+#Requires -RunAsAdministrator
+#Requires -Version 5.1
+
+Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction SilentlyContinue
+
+$stamp      = Get-Date -Format 'yyyyMMdd_HHmmss'
+$reportPath = "C:\Windows\TEMP\FST_Clock_$stamp.html"
+$logPath    = "C:\Windows\TEMP\FST_Clock_$stamp.log"
+$stageDir   = "C:\support\fstinstall"
+$depsDir    = "C:\support\fstinstall\Dependencies"
+
+$compName = $env:COMPUTERNAME
+try {
+    $reg   = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction Stop
+    $osVer = if ($reg.DisplayVersion) {
+        "Windows $($reg.CurrentMajorVersionNumber) $($reg.EditionID) $($reg.DisplayVersion)"
+    } else { $reg.ProductName }
+} catch { $osVer = "Unknown" }
+
+$clm = ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage')
+
+# ============================================================
+# LOGGING - CLM-safe (pas de methodes string)
+# ============================================================
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $ts  = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $msg = "[$ts] [$Level] $Message"
+    switch ($Level) {
+        "INFO"    { Write-Host $msg -ForegroundColor Cyan }
+        "WARNING" { Write-Host $msg -ForegroundColor Yellow }
+        "ERROR"   { Write-Host $msg -ForegroundColor Red }
+        "SUCCESS" { Write-Host $msg -ForegroundColor Green }
+    }
+    Add-Content -Path $logPath -Value $msg -ErrorAction SilentlyContinue
+}
+
+# ============================================================
+# HELPERS - CLM-safe
+# ============================================================
+function Get-WindowsAlarmsVersion {
+    try {
+        $pkg = Get-AppxPackage -Name "Microsoft.WindowsAlarms" -AllUsers -ErrorAction SilentlyContinue |
+               Select-Object -First 1
+        if ($null -ne $pkg) { return [string]$pkg.Version }
+        return "Not installed"
+    } catch { return "Unknown" }
+}
+
+# Cherche winget.exe via Get-ChildItem (resout les globs, CLM-safe)
+function Find-Winget {
+    # 1. PATH standard
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) { return $cmd.Source }
+
+    # 2. WindowsApps glob - Get-ChildItem resout le glob contrairement a Test-Path
+    $appInstaller = Get-ChildItem "C:\Program Files\WindowsApps" `
+        -Filter "Microsoft.DesktopAppInstaller_*" `
+        -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Select-Object -First 1
+
+    if ($null -ne $appInstaller) {
+        $candidate = Join-Path $appInstaller.FullName "winget.exe"
+        if (Test-Path $candidate) { return $candidate }
+    }
+
+    # 3. Profils utilisateurs
+    $profiles = Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notmatch "^(Public|Default|All Users|Default User)$" }
+    foreach ($p in $profiles) {
+        $candidate = Join-Path $p.FullName "AppData\Local\Microsoft\WindowsApps\winget.exe"
+        if (Test-Path $candidate -ErrorAction SilentlyContinue) { return $candidate }
+    }
+
+    return $null
+}
+
+# Installe les dependances X64 seulement (machine x64)
+# CLM-safe: pas de .Where() ni methodes, utilise Where-Object pipeline
+function Install-Dependencies {
+    param([string]$DepsPath)
+    if (-not (Test-Path $DepsPath)) {
+        Write-Log "Dossier dependances introuvable: $DepsPath" "WARNING"
+        return
+    }
+
+    Write-Log "Installation des dependances depuis $DepsPath ..." "INFO"
+
+    # On installe uniquement les variantes X64 pour eviter conflits
+    # Ordre: VCLibs -> NET.Native.Framework -> NET.Native.Runtime -> UI.Xaml -> WindowsAppRuntime
+    $depPatterns = @(
+        "*VCLibs*X64*",
+        "*NET.Native.Framework*X64*",
+        "*NET.Native.Runtime*X64*",
+        "*UI.Xaml*X64*",
+        "*WindowsAppRuntime*X64*"
+    )
+
+    foreach ($pattern in $depPatterns) {
+        $depFile = Get-ChildItem $DepsPath -Filter $pattern -ErrorAction SilentlyContinue |
+                   Sort-Object Name -Descending |
+                   Select-Object -First 1
+        if ($null -ne $depFile) {
+            Write-Log "Dep: $($depFile.Name)" "INFO"
+            try {
+                Add-AppxPackage -Path $depFile.FullName -ErrorAction SilentlyContinue
+                Write-Log "Dep OK: $($depFile.Name)" "INFO"
+            } catch {
+                Write-Log "Dep warning $($depFile.Name): $($_.Exception.Message)" "WARNING"
+            }
+        }
+    }
+}
+
+# ============================================================
+# ETAT INITIAL
+# ============================================================
+$vBefore = Get-WindowsAlarmsVersion
+Write-Log "=== FST MS Clock Install/Upgrade v2.0 ===" "INFO"
+Write-Log "Machine: $compName | OS: $osVer | CLM: $clm" "INFO"
+Write-Log "User: $env:USERNAME | IsSystem: $($env:USERNAME -eq 'NRC-057376C$' -or $env:USERNAME -eq 'SYSTEM')" "INFO"
+Write-Log "Version avant: $vBefore" "INFO"
+
+# Avertissement si SYSTEM
+if ($env:USERNAME -match '\$$' -or $env:USERNAME -eq "SYSTEM") {
+    Write-Log "ATTENTION: execution sous compte machine/SYSTEM. Add-AppxPackage Store sera bloque." "WARNING"
+    Write-Log "Relancer avec: PsExec64.exe \\$compName -h -u NRC\admin.xxx -p motdepasse powershell.exe ..." "WARNING"
+}
+
+$installStatus  = "Not Attempted"
+$installDetails = @()
+$methodUsed     = "none"
+
+# ============================================================
+# METHODE 1 : Add-AppxPackage depuis msixbundle pre-stage
+# ============================================================
+Write-Log "--- Methode 1: Add-AppxPackage msixbundle pre-stage ---" "INFO"
+
+$msixFile = Get-ChildItem $stageDir -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "WindowsAlarms" -and
+                           $_.Extension -match "\.(msix|msixbundle|appxbundle)$" } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+
+if ($null -ne $msixFile) {
+    Write-Log "MSIX trouve: $($msixFile.FullName)" "INFO"
+
+    # Installer les dependances d'abord
+    if (Test-Path $depsDir) {
+        Install-Dependencies -DepsPath $depsDir
+    } else {
+        Write-Log "Pas de dossier Dependencies - tentative sans dependances" "WARNING"
+    }
+
+    try {
+        Write-Log "Add-AppxPackage: $($msixFile.Name) ..." "INFO"
+        Add-AppxPackage -Path $msixFile.FullName `
+            -ForceApplicationShutdown `
+            -ErrorAction Stop
+        Write-Log "Add-AppxPackage: OK" "SUCCESS"
+        $installStatus  = "Success"
+        $installDetails += "Methode 1 OK: Add-AppxPackage $($msixFile.Name)"
+        $methodUsed      = "appx-staged"
+    } catch {
+        $errMsg = $_.Exception.Message
+        $installDetails += "Methode 1 echec: $errMsg"
+        Write-Log "Methode 1 echec: $errMsg" "WARNING"
+
+        # Si erreur "Local System not allowed" -> arreter tout de suite, pas la peine d'essayer le reste
+        if ($errMsg -match "Local System account is not allowed") {
+            Write-Log "BLOQUE: Add-AppxPackage interdit sous SYSTEM. Changer de compte PsExec." "ERROR"
+            $installDetails += "BLOQUE SYSTEME: relancer avec -u NRC\admin.compte -p pwd (sans -s)"
+            $installStatus = "Failed-SystemAccount"
+        }
+    }
+} else {
+    $installDetails += "Methode 1: aucun .msixbundle WindowsAlarms dans $stageDir"
+    Write-Log "Aucun msixbundle dans $stageDir" "WARNING"
+}
+
+# ============================================================
+# METHODE 2 : winget upgrade (seulement si methode 1 n'a pas echoue a cause de SYSTEM)
+# ============================================================
+if ($installStatus -ne "Success" -and $installStatus -ne "Failed-SystemAccount") {
+    Write-Log "--- Methode 2: winget upgrade ---" "INFO"
+
+    $wingetExe = Find-Winget
+    if ($null -ne $wingetExe) {
+        Write-Log "winget: $wingetExe" "INFO"
+
+        # source reset - utilise Start-Process (CLM-safe, pas d'invocation inline)
+        try {
+            $proc = Start-Process $wingetExe `
+                -ArgumentList "source","reset","--force" `
+                -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            Write-Log "Source reset exit: $($proc.ExitCode)" "INFO"
+            Start-Sleep -Seconds 3
+        } catch {
+            Write-Log "Source reset warning: $($_.Exception.Message)" "WARNING"
+        }
+
+        # upgrade
+        try {
+            $proc2 = Start-Process $wingetExe `
+                -ArgumentList "upgrade","9WZDNCRFJ3PR","--silent","--accept-package-agreements","--accept-source-agreements" `
+                -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            Write-Log "winget upgrade exit: $($proc2.ExitCode)" "INFO"
+            if ($proc2.ExitCode -eq 0) {
+                $installStatus  = "Success"
+                $installDetails += "Methode 2 OK: winget upgrade exit 0"
+                $methodUsed      = "winget"
+            } else {
+                $installDetails += "Methode 2: winget upgrade exit $($proc2.ExitCode)"
+                Write-Log "winget upgrade exit non-zero: $($proc2.ExitCode)" "WARNING"
+            }
+        } catch {
+            $installDetails += "Methode 2 exception: $($_.Exception.Message)"
+            Write-Log "Methode 2 exception: $($_.Exception.Message)" "WARNING"
+        }
+    } else {
+        $installDetails += "Methode 2: winget.exe introuvable"
+        Write-Log "winget introuvable" "WARNING"
+    }
+}
+
+# ============================================================
+# METHODE 3 : Re-register AppX existant (dernier recours)
+# ============================================================
+if ($installStatus -ne "Success" -and $installStatus -ne "Failed-SystemAccount") {
+    Write-Log "--- Methode 3: Re-register AppX existant ---" "INFO"
+    try {
+        $existingPkg = Get-AppxPackage -Name "Microsoft.WindowsAlarms" -AllUsers -ErrorAction SilentlyContinue |
+                       Select-Object -First 1
+        if ($null -ne $existingPkg) {
+            $manifest = Join-Path $existingPkg.InstallLocation "AppXManifest.xml"
+            if (Test-Path $manifest) {
+                Write-Log "Re-register: $manifest" "INFO"
+                Add-AppxPackage -DisableDevelopmentMode -Register $manifest -ErrorAction Stop
+                Write-Log "Re-register OK" "SUCCESS"
+                $installStatus  = "Success"
+                $installDetails += "Methode 3 OK: re-register AppX existant"
+                $methodUsed      = "appx-reregister"
+            } else {
+                $installDetails += "Methode 3: AppXManifest.xml absent"
+                Write-Log "AppXManifest.xml absent" "WARNING"
+            }
+        } else {
+            $installDetails += "Methode 3: aucun package existant"
+            Write-Log "Aucun package existant a re-register" "WARNING"
+        }
+    } catch {
+        $installDetails += "Methode 3 echec: $($_.Exception.Message)"
+        Write-Log "Methode 3 echec: $($_.Exception.Message)" "WARNING"
+    }
+}
+
+# ============================================================
+# ETAT FINAL
+# ============================================================
+$vAfter = Get-WindowsAlarmsVersion
+Write-Log "Version apres: $vAfter" "INFO"
+
+if ($installStatus -ne "Success") {
+    if ($installStatus -ne "Failed-SystemAccount") {
+        $installStatus = "Failed"
+    }
+    Write-Log "Statut: $installStatus | Methode: $methodUsed" "ERROR"
+} else {
+    Write-Log "Statut: $installStatus | Methode: $methodUsed" "SUCCESS"
+}
+
+# ============================================================
+# RAPPORT HTML
+# ============================================================
+$statusColor = switch ($installStatus) {
+    "Success"              { "#2e8b57" }
+    "Failed-SystemAccount" { "#dc3545" }
+    default                { "#dc3545" }
+}
+
+$detailRows = ""
+foreach ($d in $installDetails) {
+    $detailRows += "<li>$d</li>"
+}
+
+$reportDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+
+$warnBlock = ""
+if ($installStatus -eq "Failed-SystemAccount") {
+    $warnBlock = @"
+<div style='background:#fff3cd;border:1px solid #ffc107;padding:12px;border-radius:5px;margin-top:16px'>
+<b>CAUSE: execution sous compte SYSTEM (PsExec -s)</b><br>
+Add-AppxPackage Store est interdit sous SYSTEM par Windows.<br><br>
+<b>Solution -- remplacer la commande PsExec par:</b><br>
+<code>PsExec64.exe \\$compName -h -u NRC\admin.compte -p MotDePasse powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Content 'C:\support\fstinstall\msclock_install.txt' -Raw | Invoke-Expression"</code><br><br>
+Le compte doit etre administrateur local sur la machine cible.<br>
+Le dossier C:\support\fstinstall\ contient deja le msixbundle et les dependances.
+</div>
+"@
+}
+
+$html = @"
+<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+<title>FST Clock - $compName</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:960px;margin:0 auto;padding:20px;color:#333}
+h1{color:#0066cc;border-bottom:2px solid #0066cc;padding-bottom:8px}
+.info{background:#f5f5f5;border:1px solid #ddd;padding:12px;border-radius:5px;margin-bottom:16px;font-size:14px}
+.status{font-size:1.3em;font-weight:bold;padding:12px;border-radius:5px;border:1px solid #ddd;margin-bottom:16px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 12px;border:1px solid #ddd;vertical-align:top}
+th{background:#e8eef5;color:#0066cc}
+tr:nth-child(even){background:#f9f9f9}
+ul{margin:4px 0;padding-left:18px}
+code{background:#f0f0f0;padding:2px 6px;border-radius:3px;font-size:12px;word-break:break-all}
+</style></head><body>
+<h1>FST -- MS Clock Install/Upgrade v2.0</h1>
+<div class="info">
+<b>Machine:</b> $compName &nbsp;|&nbsp;
+<b>OS:</b> $osVer &nbsp;|&nbsp;
+<b>CLM:</b> $clm &nbsp;|&nbsp;
+<b>User:</b> $env:USERNAME &nbsp;|&nbsp;
+<b>Date:</b> $reportDate
+</div>
+<div class="status" style="color:$statusColor">
+Statut: $installStatus &nbsp;|&nbsp; Methode: $methodUsed
+</div>
+<table>
+<tr><th>Champ</th><th>Valeur</th></tr>
+<tr><td>Version avant</td><td>$vBefore</td></tr>
+<tr><td>Version apres</td><td>$vAfter</td></tr>
+<tr><td>Details</td><td><ul>$detailRows</ul></td></tr>
+</table>
+$warnBlock
+</body></html>
+"@
+
+try {
+    Set-Content -Path $reportPath -Value $html -Encoding UTF8 -ErrorAction Stop
+    Write-Log "Rapport: $reportPath" "SUCCESS"
+} catch {
+    Write-Log "Rapport write failed: $($_.Exception.Message)" "WARNING"
+}
+
+Write-Host "`nRapport: $reportPath" -ForegroundColor Green
+Write-Host "Log:     $logPath" -ForegroundColor Green

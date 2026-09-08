@@ -1,0 +1,255 @@
+<#
+.SYNOPSIS
+    FST Diagnostic - MS Clock / App Install Path v1.2
+.DESCRIPTION
+    Tests: winget, proxy, Store, rg-adguard, WindowsAlarms presence
+    Genere un rapport HTML dans C:\Windows\TEMP\
+.NOTES
+    CLM-safe, Carbon Black-safe, PS 5.1, ASCII uniquement (pas de tirets Unicode)
+    Requires: Run as Administrator
+#>
+#Requires -RunAsAdministrator
+#Requires -Version 5.1
+
+Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction SilentlyContinue
+
+$stamp      = Get-Date -Format 'yyyyMMdd_HHmmss'
+$reportPath = "C:\Windows\TEMP\FST_Diag_$stamp.html"
+
+$compName = $env:COMPUTERNAME
+try {
+    $reg   = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction Stop
+    $osVer = if ($reg.DisplayVersion) {
+        "Windows $($reg.CurrentMajorVersionNumber) $($reg.EditionID) $($reg.DisplayVersion)"
+    } else { $reg.ProductName }
+} catch { $osVer = "Unknown" }
+
+$clm     = ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage')
+$results = [ordered]@{}
+
+function Set-NRCProxy {
+    try {
+        $proxy = New-Object Net.WebProxy("http://proxy.paz.nrc.gc.ca:8080/accelerated_pac_base.pac")
+        $proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials
+        $proxy.BypassProxyOnLocal = $true
+        [Net.WebRequest]::DefaultWebProxy = $proxy
+    } catch {}
+}
+
+function Test-Url {
+    param([string]$Url)
+    try {
+        Set-NRCProxy
+        $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
+        return @{ Status = "OK ($($resp.StatusCode))"; Color = "#2e8b57" }
+    } catch {
+        $msg = $_.Exception.Message -replace '\r?\n',' '
+        if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 120) + "..." }
+        return @{ Status = "BLOCKED - $msg"; Color = "#dc3545" }
+    }
+}
+
+function Truncate {
+    param([string]$s, [int]$max = 300)
+    if ($s.Length -gt $max) { return $s.Substring(0, $max) + "..." }
+    return $s
+}
+
+# ============================================================
+# TEST 1 : winget fonctionnel ?
+# ============================================================
+Write-Host "[1/7] Testing winget..." -ForegroundColor Cyan
+
+$wingetCmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+if ($null -ne $wingetCmd) {
+    $wingetPath = $wingetCmd.Source
+    try {
+        $out = & winget source list 2>&1
+        $outStr = Truncate ($out -join " | ")
+        if ($LASTEXITCODE -eq 0) {
+            $results["1 - Winget"] = @{
+                Status = "OK -- $wingetPath"
+                Color  = "#2e8b57"
+                Detail = $outStr
+            }
+        } else {
+            $results["1 - Winget"] = @{
+                Status = "PRESENT mais source list echoue (exit $LASTEXITCODE)"
+                Color  = "#ff8c00"
+                Detail = $outStr
+            }
+        }
+    } catch {
+        $results["1 - Winget"] = @{ Status = "Erreur: $($_.Exception.Message)"; Color = "#dc3545"; Detail = "" }
+    }
+} else {
+    $results["1 - Winget"] = @{ Status = "NOT FOUND in PATH"; Color = "#dc3545"; Detail = "" }
+}
+
+# ============================================================
+# TEST 2 : Contexte d'execution (user/SYSTEM)
+# ============================================================
+Write-Host "[2/7] Checking execution context..." -ForegroundColor Cyan
+$currentUser  = $env:USERNAME
+$isSystem     = ($currentUser -eq "SYSTEM")
+$contextColor = if ($isSystem) { "#ff8c00" } else { "#2e8b57" }
+$results["2 - Contexte execution"] = @{
+    Status = "USER: $currentUser | SYSTEM: $isSystem | COMPUTERNAME: $compName"
+    Color  = $contextColor
+    Detail = "Note: winget msstore ne fonctionne pas sous SYSTEM (GPO NRC). Requiert un compte user standard."
+}
+
+# ============================================================
+# TEST 3 : WindowsAlarms - tous les users
+# ============================================================
+Write-Host "[3/7] Checking WindowsAlarms (all users)..." -ForegroundColor Cyan
+try {
+    $pkgAll  = Get-AppxPackage -Name "Microsoft.WindowsAlarms" -AllUsers -ErrorAction SilentlyContinue
+    $pkgUser = Get-AppxPackage -Name "Microsoft.WindowsAlarms" -ErrorAction SilentlyContinue
+
+    $allCount  = if ($null -ne $pkgAll)  { @($pkgAll).Count  } else { 0 }
+    $userCount = if ($null -ne $pkgUser) { @($pkgUser).Count } else { 0 }
+
+    if ($allCount -gt 0) {
+        $ver = (@($pkgAll)[0]).Version
+        $results["3 - Microsoft.WindowsAlarms"] = @{
+            Status = "INSTALLE (AllUsers: $allCount, CurrentUser: $userCount) -- v$ver"
+            Color  = "#2e8b57"
+            Detail = "InstallLocation: $((@($pkgAll)[0]).InstallLocation)"
+        }
+    } else {
+        $results["3 - Microsoft.WindowsAlarms"] = @{
+            Status = "NON INSTALLE (AllUsers: 0, CurrentUser: $userCount)"
+            Color  = "#ff8c00"
+            Detail = ""
+        }
+    }
+} catch {
+    $results["3 - Microsoft.WindowsAlarms"] = @{ Status = "Erreur: $($_.Exception.Message)"; Color = "#dc3545"; Detail = "" }
+}
+
+# ============================================================
+# TEST 4 : Proxy NRC (PAC)
+# ============================================================
+Write-Host "[4/7] Testing proxy PAC..." -ForegroundColor Cyan
+$r = Test-Url -Url "http://proxy.paz.nrc.gc.ca:8080/accelerated_pac_base.pac"
+$results["4 - Proxy NRC (PAC)"] = @{ Status = $r.Status; Color = $r.Color; Detail = "" }
+
+# ============================================================
+# TEST 5 : Microsoft Store
+# ============================================================
+Write-Host "[5/7] Testing Microsoft Store endpoint..." -ForegroundColor Cyan
+$r = Test-Url -Url "https://apps.microsoft.com/store/detail/9WZDNCRFJ3PR"
+$results["5 - Microsoft Store (apps.microsoft.com)"] = @{ Status = $r.Status; Color = $r.Color; Detail = "" }
+
+# ============================================================
+# TEST 6 : store.rg-adguard.net (proxy Store alternatif)
+# ============================================================
+Write-Host "[6/7] Testing rg-adguard..." -ForegroundColor Cyan
+$rgUrl = "https://store.rg-adguard.net/api/GetFiles?type=PackageFamilyName&url=Microsoft.WindowsAlarms_8wekyb3d8bbwe&ring=Retail&lang=en-US"
+$r = Test-Url -Url $rgUrl
+$rgDetail = ""
+if ($r.Color -eq "#2e8b57") {
+    try {
+        Set-NRCProxy
+        $resp2 = Invoke-WebRequest -Uri $rgUrl -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
+        $msixLinks   = [regex]::Matches($resp2.Content, 'href="(https://[^"]+\.msix[^"]*)"')   | ForEach-Object { $_.Groups[1].Value }
+        $bundleLinks = [regex]::Matches($resp2.Content, 'href="(https://[^"]+\.msixbundle[^"]*)"') | ForEach-Object { $_.Groups[1].Value }
+        $appxLinks   = [regex]::Matches($resp2.Content, 'href="(https://[^"]+\.appxbundle[^"]*)"') | ForEach-Object { $_.Groups[1].Value }
+        $allLinks    = @($msixLinks) + @($bundleLinks) + @($appxLinks)
+        if ($allLinks.Count -gt 0) {
+            $rgDetail = "Packages trouves ($($allLinks.Count)): " + (Truncate ($allLinks -join " | ") 400)
+        } else {
+            $rgDetail = "Accessible mais aucun lien .msix/.msixbundle/.appxbundle trouve."
+        }
+    } catch {
+        $rgDetail = "Parse erreur: $($_.Exception.Message)"
+    }
+}
+$results["6 - store.rg-adguard.net"] = @{ Status = $r.Status; Color = $r.Color; Detail = $rgDetail }
+
+# ============================================================
+# TEST 7 : winget search msstore
+# ============================================================
+Write-Host "[7/7] winget search msstore..." -ForegroundColor Cyan
+$wingetCmd3 = Get-Command winget.exe -ErrorAction SilentlyContinue
+if ($null -ne $wingetCmd3) {
+    try {
+        $out3   = & winget search "Microsoft.WindowsAlarms" --source msstore 2>&1
+        $outStr3 = Truncate ($out3 -join " | ")
+        $color3  = if ($LASTEXITCODE -eq 0) { "#2e8b57" } else { "#ff8c00" }
+        $results["7 - winget search WindowsAlarms (msstore)"] = @{
+            Status = "exit $LASTEXITCODE"
+            Color  = $color3
+            Detail = $outStr3
+        }
+    } catch {
+        $results["7 - winget search WindowsAlarms (msstore)"] = @{
+            Status = "Erreur: $($_.Exception.Message)"; Color = "#dc3545"; Detail = ""
+        }
+    }
+} else {
+    $results["7 - winget search WindowsAlarms (msstore)"] = @{
+        Status = "Skipped (winget absent)"; Color = "#6c757d"; Detail = ""
+    }
+}
+
+# ============================================================
+# RAPPORT HTML
+# ============================================================
+$rows = ""
+foreach ($key in $results.Keys) {
+    $r      = $results[$key]
+    $detail = if ($r.Detail) { "<br><small style='color:#666'>$($r.Detail)</small>" } else { "" }
+    $rows  += "<tr><td><b>$key</b></td><td style='color:$($r.Color);font-weight:bold'>$($r.Status)$detail</td></tr>"
+}
+
+$reportDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+
+$html = @"
+<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+<title>FST Diag - $compName</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:960px;margin:0 auto;padding:20px;color:#333}
+h1{color:#0066cc;border-bottom:2px solid #0066cc;padding-bottom:8px}
+.info{background:#f5f5f5;border:1px solid #ddd;padding:12px;border-radius:5px;margin-bottom:20px;font-size:14px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 12px;border:1px solid #ddd;vertical-align:top;word-break:break-word}
+th{background:#e8eef5;color:#0066cc}
+tr:nth-child(even){background:#f9f9f9}
+.legend{margin-top:20px;font-size:12px;color:#555;background:#fffbea;border:1px solid #ffe58f;padding:10px;border-radius:5px}
+</style></head><body>
+<h1>FST Diagnostic -- MS Clock Install Path v1.2</h1>
+<div class="info">
+<b>Machine:</b> $compName &nbsp;|&nbsp;
+<b>OS:</b> $osVer &nbsp;|&nbsp;
+<b>CLM:</b> $clm &nbsp;|&nbsp;
+<b>Date:</b> $reportDate
+</div>
+<table>
+<tr><th style="width:40%">Test</th><th>Resultat</th></tr>
+$rows
+</table>
+<div class="legend">
+<b>Strategies selon resultats :</b><br>
+Winget OK + user std + msstore accessible  -- winget install 9WZDNCRFJ3PR<br>
+Winget OK + user std + msstore bloque      -- winget install Microsoft.WindowsAlarms --source winget<br>
+rg-adguard OK                              -- telecharger MSIX + Add-AppxPackage<br>
+Tout bloque                                -- MSIX pre-stage dans C:\support\fstinstall\ + Add-AppxPackage<br>
+<br>
+<b>Note PsExec :</b> -s = SYSTEM (winget msstore KO). Pour tester winget msstore, utiliser sans -s ou avec -u username.
+</div>
+</body></html>
+"@
+
+try {
+    Set-Content -Path $reportPath -Value $html -Encoding UTF8 -ErrorAction Stop
+    Write-Host "`nRapport: $reportPath" -ForegroundColor Green
+} catch {
+    Write-Host "Rapport write failed: $($_.Exception.Message)" -ForegroundColor Red
+}
+
+Write-Host "Machine : $compName" -ForegroundColor Cyan
+Write-Host "OS      : $osVer" -ForegroundColor Cyan
+Write-Host "CLM     : $clm" -ForegroundColor Cyan
+Write-Host "User    : $env:USERNAME" -ForegroundColor Cyan

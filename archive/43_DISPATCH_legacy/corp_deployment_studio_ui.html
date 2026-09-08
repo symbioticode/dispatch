@@ -1,0 +1,317 @@
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:var(--font-sans,system-ui,sans-serif)}
+.app{background:var(--color-background-tertiary,#f5f5f3);min-height:600px;padding:0}
+.topbar{background:var(--color-background-primary);border-bottom:0.5px solid var(--color-border-tertiary);padding:0 28px;height:52px;display:flex;align-items:center;justify-content:space-between}
+.logo{display:flex;align-items:center;gap:10px}
+.logo-mark{width:28px;height:28px;background:#185FA5;border-radius:6px;display:flex;align-items:center;justify-content:center}
+.logo-mark svg{width:16px;height:16px}
+.logo-text{font-size:14px;font-weight:500;color:var(--color-text-primary);letter-spacing:-0.2px}
+.logo-sub{font-size:12px;color:var(--color-text-tertiary);margin-left:4px;font-weight:400}
+.status-dot{width:7px;height:7px;border-radius:50%;background:#1D9E75;display:inline-block;margin-right:6px}
+.conn-label{font-size:12px;color:var(--color-text-secondary);display:flex;align-items:center}
+.main{padding:32px 28px;display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}
+.card{background:var(--color-background-primary);border:0.5px solid var(--color-border-tertiary);border-radius:12px;padding:24px}
+.card-label{font-size:11px;font-weight:500;color:var(--color-text-tertiary);text-transform:uppercase;letter-spacing:.08em;margin-bottom:20px}
+.field{margin-bottom:16px}
+.field label{font-size:12px;color:var(--color-text-secondary);display:block;margin-bottom:6px;font-weight:500}
+.field input,.field select{width:100%;font-size:14px;padding:0 12px;height:38px;border-radius:8px;border:0.5px solid var(--color-border-secondary);background:var(--color-background-secondary);color:var(--color-text-primary);font-family:inherit;outline:none;transition:border-color .15s}
+.field input:focus,.field select:focus{border-color:#378ADD;box-shadow:0 0 0 3px #378ADD22}
+.machine-tag{font-family:var(--font-mono,monospace);font-size:13px;letter-spacing:.03em}
+.app-meta{margin-top:8px;padding:10px 12px;background:var(--color-background-secondary);border-radius:8px;border:0.5px solid var(--color-border-tertiary)}
+.app-meta-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+.app-meta-row:last-child{margin-bottom:0}
+.app-meta-key{font-size:11px;color:var(--color-text-tertiary)}
+.app-meta-val{font-size:11px;color:var(--color-text-secondary);font-family:var(--font-mono,monospace)}
+.pill{display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:3px 9px;border-radius:20px;font-weight:500}
+.pill-blue{background:#E6F1FB;color:#0C447C}
+.pill-green{background:#EAF3DE;color:#27500A}
+.pill-amber{background:#FAEEDA;color:#633806}
+.pill-red{background:#FCEBEB;color:#791F1F}
+.pill-gray{background:var(--color-background-secondary);color:var(--color-text-secondary);border:0.5px solid var(--color-border-tertiary)}
+.deploy-btn{width:100%;height:42px;border-radius:8px;border:none;background:#185FA5;color:#fff;font-size:14px;font-weight:500;cursor:pointer;margin-top:8px;letter-spacing:-.1px;transition:background .15s,transform .1s;font-family:inherit}
+.deploy-btn:hover{background:#0C447C}
+.deploy-btn:active{transform:scale(0.98)}
+.deploy-btn:disabled{background:var(--color-background-secondary);color:var(--color-text-tertiary);cursor:not-allowed;transform:none}
+.right-col{display:flex;flex-direction:column;gap:20px}
+.log-card{background:var(--color-background-primary);border:0.5px solid var(--color-border-tertiary);border-radius:12px;overflow:hidden}
+.log-header{padding:14px 20px;border-bottom:0.5px solid var(--color-border-tertiary);display:flex;align-items:center;justify-content:space-between}
+.log-header-left{display:flex;align-items:center;gap:10px}
+.log-title{font-size:13px;font-weight:500;color:var(--color-text-primary)}
+.log-body{padding:16px 20px;font-family:var(--font-mono,monospace);font-size:12px;line-height:1.7;min-height:180px;max-height:220px;overflow-y:auto;background:var(--color-background-secondary)}
+.log-line{display:flex;gap:10px;margin-bottom:2px}
+.log-ts{color:var(--color-text-tertiary);min-width:80px;flex-shrink:0}
+.log-lvl-info{color:#378ADD}
+.log-lvl-success{color:#1D9E75}
+.log-lvl-warning{color:#BA7517}
+.log-lvl-error{color:#E24B4A}
+.log-msg{color:var(--color-text-secondary)}
+.log-msg.success{color:#1D9E75}
+.log-msg.error{color:#E24B4A}
+.step-list{display:flex;flex-direction:column;gap:6px}
+.step{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:8px;background:var(--color-background-secondary);border:0.5px solid var(--color-border-tertiary)}
+.step-icon{width:20px;height:20px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+.step-icon.done{background:#EAF3DE}
+.step-icon.done svg{width:10px;height:10px;stroke:#1D9E75}
+.step-icon.running{background:#E6F1FB}
+.step-icon.running svg{width:10px;height:10px;stroke:#378ADD}
+.step-icon.pending{background:var(--color-background-primary);border:0.5px solid var(--color-border-secondary)}
+.step-icon.err{background:#FCEBEB}
+.step-icon.err svg{width:10px;height:10px;stroke:#E24B4A}
+.step-name{font-size:13px;color:var(--color-text-primary);flex:1}
+.step-name.muted{color:var(--color-text-tertiary)}
+.step-status{font-size:11px;font-weight:500}
+.step-status.done{color:#1D9E75}
+.step-status.running{color:#378ADD}
+.step-status.pending{color:var(--color-text-tertiary)}
+.step-status.err{color:#E24B4A}
+.history-row{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:0.5px solid var(--color-border-tertiary);font-size:12px}
+.history-row:last-child{border-bottom:none}
+.history-machine{font-family:var(--font-mono,monospace);font-size:12px;color:var(--color-text-primary);min-width:110px}
+.history-app{color:var(--color-text-secondary);flex:1}
+.history-time{color:var(--color-text-tertiary);min-width:80px;text-align:right}
+.spinner{width:14px;height:14px;border:2px solid #B5D4F4;border-top-color:#185FA5;border-radius:50%;animation:spin .7s linear infinite;flex-shrink:0}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.4}}
+.cursor{animation:blink 1s ease-in-out infinite;color:#378ADD}
+</style>
+<div class="app">
+<div class="topbar">
+  <div class="logo">
+    <div class="logo-mark">
+      <svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="3" width="12" height="9" rx="1.5"/><line x1="5" y1="14" x2="11" y2="14"/><line x1="8" y1="12" x2="8" y2="14"/>
+      </svg>
+    </div>
+    <span class="logo-text">Corp Deployment Studio<span class="logo-sub">FST Team</span></span>
+  </div>
+  <div class="conn-label"><span class="status-dot" id="conn-dot"></span><span id="conn-text">Tunnel active</span></div>
+</div>
+
+<div class="main">
+  <div class="card">
+    <div class="card-label">New deployment</div>
+    <div class="field">
+      <label>Target machine</label>
+      <input class="machine-tag" type="text" id="machine-input" placeholder="NRC-012345C" value="NRC-057376C" autocomplete="off" spellcheck="false"/>
+    </div>
+    <div class="field">
+      <label>Application</label>
+      <select id="app-select" onchange="updateMeta()">
+        <option value="clock">Windows Clock (MS Focus)</option>
+        <option value="notepad">Notepad Modern</option>
+        <option value="terminal">Windows Terminal</option>
+        <option value="powertoys">PowerToys</option>
+      </select>
+    </div>
+    <div class="app-meta" id="app-meta">
+      <div class="app-meta-row"><span class="app-meta-key">Package</span><span class="app-meta-val">Microsoft.WindowsAlarms</span></div>
+      <div class="app-meta-row"><span class="app-meta-key">Store ID</span><span class="app-meta-val">9WZDNCRFJ3PR</span></div>
+      <div class="app-meta-row"><span class="app-meta-key">Staged version</span><span class="app-meta-val" style="display:flex;align-items:center;gap:6px">11.2512.0.0 <span class="pill pill-green">ready</span></span></div>
+    </div>
+    <div style="margin-top:16px;display:flex;gap:8px;align-items:center">
+      <span style="font-size:12px;color:var(--color-text-secondary)">Method</span>
+      <span class="pill pill-blue">staged MSIX</span>
+      <span class="pill pill-gray">winget</span>
+      <span class="pill pill-gray">re-register</span>
+    </div>
+    <button class="deploy-btn" id="deploy-btn" onclick="startDeploy()">Deploy</button>
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button style="flex:1;height:32px;border-radius:8px;border:0.5px solid var(--color-border-secondary);background:transparent;color:var(--color-text-secondary);font-size:12px;cursor:pointer;font-family:inherit" onclick="startDiag()">Run diagnostic only</button>
+      <button style="height:32px;padding:0 12px;border-radius:8px;border:0.5px solid var(--color-border-secondary);background:transparent;color:var(--color-text-secondary);font-size:12px;cursor:pointer;font-family:inherit" onclick="resetAll()">Reset</button>
+    </div>
+  </div>
+
+  <div class="right-col">
+    <div class="card" style="padding:20px">
+      <div class="card-label" style="margin-bottom:14px">Steps</div>
+      <div class="step-list" id="step-list">
+        <div class="step"><div class="step-icon pending" id="si0"></div><span class="step-name muted" id="sn0">Diagnostic — fstdiag.txt</span><span class="step-status pending" id="ss0">waiting</span></div>
+        <div class="step"><div class="step-icon pending" id="si1"></div><span class="step-name muted" id="sn1">Stage MSIX + dependencies</span><span class="step-status pending" id="ss1">waiting</span></div>
+        <div class="step"><div class="step-icon pending" id="si2"></div><span class="step-name muted" id="sn2">Method 1 — Add-AppxPackage</span><span class="step-status pending" id="ss2">waiting</span></div>
+        <div class="step"><div class="step-icon pending" id="si3"></div><span class="step-name muted" id="sn3">Provisioning — AllUsers</span><span class="step-status pending" id="ss3">waiting</span></div>
+        <div class="step"><div class="step-icon pending" id="si4"></div><span class="step-name muted" id="sn4">Version verification</span><span class="step-status pending" id="ss4">waiting</span></div>
+      </div>
+    </div>
+
+    <div class="log-card">
+      <div class="log-header">
+        <div class="log-header-left">
+          <div id="log-spinner" style="display:none" class="spinner"></div>
+          <span class="log-title">Live log</span>
+        </div>
+        <span id="log-badge" class="pill pill-gray">idle</span>
+      </div>
+      <div class="log-body" id="log-body">
+        <div class="log-line"><span class="log-ts">—</span><span class="log-msg" style="color:var(--color-text-tertiary)">Waiting for deployment<span class="cursor">_</span></span></div>
+      </div>
+    </div>
+
+    <div class="card" style="padding:20px">
+      <div class="card-label" style="margin-bottom:12px">Recent deployments</div>
+      <div id="history">
+        <div class="history-row"><span class="history-machine">NRC-057376C</span><span class="history-app">Windows Clock</span><span class="pill pill-green" style="margin-right:4px">success</span><span class="history-time">today 17:02</span></div>
+        <div class="history-row"><span class="history-machine">NRC-044201C</span><span class="history-app">Notepad Modern</span><span class="pill pill-green" style="margin-right:4px">success</span><span class="history-time">yesterday</span></div>
+        <div class="history-row"><span class="history-machine">NRC-038817C</span><span class="history-app">Windows Clock</span><span class="pill pill-amber" style="margin-right:4px">partial</span><span class="history-time">Mar 24</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+
+<script>
+const apps={clock:{pkg:"Microsoft.WindowsAlarms",store:"9WZDNCRFJ3PR",ver:"11.2512.0.0",status:"ready"},notepad:{pkg:"Microsoft.WindowsNotepad",store:"XPDP273C0XHKH",ver:"11.2501.0.0",status:"ready"},terminal:{pkg:"Microsoft.WindowsTerminal",store:"9N0DX20HK701",ver:"1.21.0.0",status:"ready"},powertoys:{pkg:"Microsoft.PowerToys",store:"XP89DCGQ3MK6T",ver:"0.88.0",status:"staged"}};
+const statusColors={ready:"pill-green",staged:"pill-amber",missing:"pill-red"};
+function updateMeta(){
+  const a=apps[document.getElementById("app-select").value];
+  document.getElementById("app-meta").innerHTML=`
+    <div class="app-meta-row"><span class="app-meta-key">Package</span><span class="app-meta-val">${a.pkg}</span></div>
+    <div class="app-meta-row"><span class="app-meta-key">Store ID</span><span class="app-meta-val">${a.store}</span></div>
+    <div class="app-meta-row"><span class="app-meta-key">Staged version</span><span class="app-meta-val" style="display:flex;align-items:center;gap:6px">${a.ver} <span class="pill ${statusColors[a.status]}">${a.status}</span></span></div>`;
+}
+const checkSvg=`<svg viewBox="0 0 10 10" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="1.5,5 4,7.5 8.5,2"/></svg>`;
+const spinSvg=`<div class="spinner" style="width:10px;height:10px;border-width:1.5px"></div>`;
+const xSvg=`<svg viewBox="0 0 10 10" fill="none" stroke-width="1.5" stroke-linecap="round"><line x1="2" y1="2" x2="8" y2="8"/><line x1="8" y1="2" x2="2" y2="8"/></svg>`;
+function setStep(i,state,label){
+  const ic=document.getElementById("si"+i);
+  const nm=document.getElementById("sn"+i);
+  const st=document.getElementById("ss"+i);
+  ic.className="step-icon "+state;
+  ic.innerHTML=state==="done"?checkSvg:state==="running"?spinSvg:state==="err"?xSvg:"";
+  nm.className="step-name"+(state==="pending"?" muted":"");
+  st.className="step-status "+state;
+  const labels={done:"done",running:"running...",pending:"waiting",err:"failed"};
+  st.textContent=labels[state]||state;
+}
+let logLines=[];
+function addLog(ts,lvl,msg){
+  logLines.push({ts,lvl,msg});
+  const b=document.getElementById("log-body");
+  b.innerHTML=logLines.map(l=>`<div class="log-line"><span class="log-ts">${l.ts}</span><span class="log-lvl-${l.lvl}">[${l.lvl.toUpperCase()}]</span><span class="log-msg ${l.lvl==="success"?"success":l.lvl==="error"?"error":""}">${l.msg}</span></div>`).join("");
+  b.scrollTop=b.scrollHeight;
+}
+function setLogBadge(state){
+  const b=document.getElementById("log-badge");
+  const map={idle:["pill-gray","idle"],running:["pill-blue","running"],success:["pill-green","success"],error:["pill-red","error"]};
+  const[cls,txt]=map[state]||map.idle;
+  b.className="pill "+cls;b.textContent=txt;
+}
+let running=false;
+function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
+async function startDeploy(){
+  if(running)return;
+  running=true;
+  const machine=document.getElementById("machine-input").value.trim().toUpperCase().replace(/^NRC([^-])/,"NRC-$1")||"NRC-UNKNOWN";
+  const appKey=document.getElementById("app-select").value;
+  const app=apps[appKey];
+  document.getElementById("deploy-btn").disabled=true;
+  document.getElementById("log-spinner").style.display="block";
+  setLogBadge("running");
+  logLines=[];
+  const t=()=>{const n=new Date();return`${String(n.getHours()).padStart(2,"0")}:${String(n.getMinutes()).padStart(2,"0")}:${String(n.getSeconds()).padStart(2,"0")}`};
+  addLog(t(),"info",`=== Deployment started: ${app.pkg} on ${machine} ===`);
+  await sleep(400);
+  setStep(0,"running");
+  addLog(t(),"info","Running fstdiag.txt via PsExec...");
+  await sleep(900);
+  addLog(t(),"info",`Winget: NOT FOUND in PATH (searching profiles...)`);
+  await sleep(500);
+  addLog(t(),"info","Winget found: C:\\Program Files\\WindowsApps\\Microsoft.DesktopAppInstaller_*");
+  await sleep(400);
+  addLog(t(),"info",`${app.pkg}: installed (AllUsers: 1) -- v${app.ver}`);
+  await sleep(300);
+  addLog(t(),"info","Proxy NRC (PAC): OK (200)");
+  await sleep(200);
+  setStep(0,"done");
+  await sleep(200);
+  setStep(1,"running");
+  addLog(t(),"info","Staging MSIX to \\\\"+machine+"\\C$\\support\\fstinstall\\...");
+  await sleep(700);
+  addLog(t(),"info","xcopy msixbundle: OK (30.5 MB)");
+  await sleep(400);
+  addLog(t(),"info","xcopy Dependencies\\*X64*: OK (22 files)");
+  await sleep(300);
+  setStep(1,"done");
+  await sleep(200);
+  setStep(2,"running");
+  addLog(t(),"info","--- Method 1: Add-AppxPackage staged MSIX ---");
+  await sleep(400);
+  addLog(t(),"info","Dep: Microsoft.VCLibs.140.00.UWPDesktop_X64.appx");
+  await sleep(500);
+  addLog(t(),"info","Dep OK: Microsoft.VCLibs.140.00.UWPDesktop_X64.appx");
+  await sleep(300);
+  addLog(t(),"info","Dep OK: Microsoft.NET.Native.Framework.2.2_X64.appx");
+  await sleep(300);
+  addLog(t(),"info","Dep OK: Microsoft.NET.Native.Runtime.2.2_X64.appx");
+  await sleep(300);
+  addLog(t(),"info","Dep OK: Microsoft.UI.Xaml.2.8_X64.appx");
+  await sleep(600);
+  addLog(t(),"info","Dep OK: Microsoft.WindowsAppRuntime.1.8_X64.msix");
+  await sleep(800);
+  addLog(t(),"success",`Add-AppxPackage: ${app.pkg} OK`);
+  setStep(2,"done");
+  await sleep(200);
+  setStep(3,"running");
+  addLog(t(),"info","Running Add-AppxProvisionedPackage -Online...");
+  await sleep(900);
+  addLog(t(),"success","Provisioning: OK -- package available to all users");
+  setStep(3,"done");
+  await sleep(200);
+  setStep(4,"running");
+  addLog(t(),"info","Reading version from AppXManifest.xml...");
+  await sleep(500);
+  addLog(t(),"success",`Version confirmed: ${app.ver}`);
+  setStep(4,"done");
+  await sleep(300);
+  addLog(t(),"success",`=== SUCCESS | Method: appx-staged | ${machine} | ${app.ver} ===`);
+  setLogBadge("success");
+  document.getElementById("log-spinner").style.display="none";
+  document.getElementById("deploy-btn").disabled=false;
+  const h=document.getElementById("history");
+  const now=new Date();
+  const timeStr=`today ${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}`;
+  const newRow=document.createElement("div");
+  newRow.className="history-row";
+  newRow.innerHTML=`<span class="history-machine">${machine}</span><span class="history-app">${app.pkg.split(".").pop()}</span><span class="pill pill-green" style="margin-right:4px">success</span><span class="history-time">${timeStr}</span>`;
+  h.insertBefore(newRow,h.firstChild);
+  running=false;
+}
+async function startDiag(){
+  if(running)return;
+  running=true;
+  const machine=document.getElementById("machine-input").value.trim().toUpperCase()||"NRC-UNKNOWN";
+  document.getElementById("log-spinner").style.display="block";
+  setLogBadge("running");
+  logLines=[];
+  const t=()=>{const n=new Date();return`${String(n.getHours()).padStart(2,"0")}:${String(n.getMinutes()).padStart(2,"0")}:${String(n.getSeconds()).padStart(2,"0")}`};
+  addLog(t(),"info",`=== Diagnostic: ${machine} ===`);
+  await sleep(400);
+  addLog(t(),"info","[1/7] Testing winget...");
+  await sleep(700);
+  addLog(t(),"warning","Winget NOT FOUND in PATH -- found via Get-ChildItem");
+  await sleep(400);
+  addLog(t(),"info","[2/7] Execution context: SYSTEM -- AppX installs will be blocked");
+  await sleep(400);
+  addLog(t(),"info","[3/7] WindowsAlarms: INSTALLED (AllUsers:1) -- v1.0.75.0");
+  await sleep(500);
+  addLog(t(),"info","[4/7] Proxy NRC (PAC): OK (200)");
+  await sleep(400);
+  addLog(t(),"info","[5/7] Microsoft Store (apps.microsoft.com): OK (200)");
+  await sleep(500);
+  addLog(t(),"warning","[6/7] store.rg-adguard.net: BLOCKED (timeout)");
+  await sleep(300);
+  addLog(t(),"info","[7/7] winget search msstore: Skipped (SYSTEM context)");
+  await sleep(300);
+  addLog(t(),"success","=== Diagnostic complete -- report saved ===");
+  setLogBadge("success");
+  document.getElementById("log-spinner").style.display="none";
+  running=false;
+}
+function resetAll(){
+  if(running)return;
+  for(let i=0;i<5;i++)setStep(i,"pending","waiting");
+  logLines=[];
+  document.getElementById("log-body").innerHTML=`<div class="log-line"><span class="log-ts">--</span><span class="log-msg" style="color:var(--color-text-tertiary)">Waiting for deployment<span class="cursor">_</span></span></div>`;
+  setLogBadge("idle");
+}
+</script>
