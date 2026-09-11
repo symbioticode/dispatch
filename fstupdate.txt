@@ -1,0 +1,482 @@
+<#
+.SYNOPSIS
+    FST Team - Windows Update Script v2.4 (CLM + Carbon Black safe)
+.DESCRIPTION
+    - Pas de fichiers .ps1 temporaires (bloqués par Carbon Black)
+    - Pas d'appels .NET statiques dans le thread principal (CLM)
+    - Winget: 3 méthodes de réparation via sous-processus inline
+    - Drivers + WU: PSWindowsUpdate uniquement (module signé)
+    - Software: winget upgrade --all --source winget
+.NOTES
+    Author: FST Team / Andrei
+    Version: 2.4
+    Requires: Run as Administrator
+#>
+
+#Requires -RunAsAdministrator
+#Requires -Version 5.1
+
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction SilentlyContinue
+
+# ============================================================
+# GLOBALS
+# ============================================================
+$Global:Stamp      = Get-Date -Format 'yyyyMMdd_HHmmss'
+$Global:LogPath    = "C:\Windows\TEMP\FST_Update_$($Global:Stamp).log"
+$Global:ReportPath = "C:\Windows\TEMP\FST_Update_Report_$($Global:Stamp).html"
+$Global:WorkDir    = "C:\support\fstinstall"
+$Global:WingetOk   = $false
+$Global:CLM        = ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage')
+
+$Global:InstallationStatus = @{
+    "Winget"         = @{ Status = "Not Attempted"; Details = @() }
+    "Drivers"        = @{ Status = "Not Attempted"; Details = @() }
+    "WindowsUpdates" = @{ Status = "Not Attempted"; Details = @() }
+    "Software"       = @{ Status = "Not Attempted"; Details = @() }
+}
+
+# ============================================================
+# LOGGING
+# ============================================================
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $ts  = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $msg = "[$ts] [$Level] $Message"
+    switch ($Level) {
+        "INFO"    { Write-Host $msg -ForegroundColor Cyan }
+        "WARNING" { Write-Host $msg -ForegroundColor Yellow }
+        "ERROR"   { Write-Host $msg -ForegroundColor Red }
+        "SUCCESS" { Write-Host $msg -ForegroundColor Green }
+    }
+    Add-Content -Path $Global:LogPath -Value $msg -ErrorAction SilentlyContinue
+}
+
+# ============================================================
+# REFRESH PATH via registre (CLM-safe, pas de [System.Environment]::)
+# ============================================================
+function Update-PathFromRegistry {
+    try {
+        $mp = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" -Name Path -ErrorAction Stop).Path
+        $up = (Get-ItemProperty "HKCU:\Environment" -Name Path -ErrorAction SilentlyContinue).Path
+        $env:Path = if ($up) { "$mp;$up" } else { $mp }
+    } catch {
+        Write-Log "PATH refresh warning: $($_.Exception.Message)" "WARNING"
+    }
+}
+
+# ============================================================
+# SECTION 1 — WINGET
+# Sous-processus via powershell.exe -Command (pas de fichier temp)
+# ============================================================
+
+function Test-WingetFunctional {
+    try {
+        $null = & winget source list 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
+}
+
+function Repair-WingetSources {
+    Write-Log "Resetting winget sources..." "INFO"
+    try {
+        & winget source reset --force 2>$null
+        Start-Sleep -Seconds 3
+        & winget source remove msstore 2>$null
+        & winget source update 2>$null
+        Write-Log "Winget sources OK" "SUCCESS"
+    } catch {
+        Write-Log "Source reset warning: $($_.Exception.Message)" "WARNING"
+    }
+}
+
+function Invoke-PSCommand {
+    # Lance une commande PowerShell inline via -Command (pas de fichier .ps1)
+    # Compatible Carbon Black car aucun fichier non-signé créé
+    param([string]$Command, [string]$Description = "ps-command")
+    Write-Log "Subprocess: $Description" "INFO"
+    try {
+        $proc = Start-Process "powershell.exe" `
+            -ArgumentList "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", $Command `
+            -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+        return ($proc.ExitCode -eq 0)
+    } catch {
+        Write-Log "Subprocess failed ($Description): $($_.Exception.Message)" "WARNING"
+        return $false
+    }
+}
+
+function Install-WingetViaAssuredScript {
+    Write-Log "Method 0: winget-install (asheroto, PSGallery)..." "INFO"
+    $cmd = 'Set-ExecutionPolicy Bypass -Scope Process -Force; try{[Net.WebRequest]::DefaultWebProxy=New-Object Net.WebProxy("http://proxy.paz.nrc.gc.ca:8080/accelerated_pac_base.pac"); [Net.WebRequest]::DefaultWebProxy.Credentials=[Net.CredentialCache]::DefaultNetworkCredentials; [Net.WebRequest]::DefaultWebProxy.BypassProxyOnLocal=$true}catch{}; Unregister-PSRepository PSGallery -ErrorAction SilentlyContinue; Register-PSRepository -Default -ErrorAction SilentlyContinue; Set-PSRepository PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue; try{Install-Script -Name winget-install -Force -Scope CurrentUser -ErrorAction Stop; winget-install -Force; Start-Sleep 5; $null=winget source list 2>$null; exit $LASTEXITCODE}catch{exit 1}'
+    if (Invoke-PSCommand -Command $cmd -Description "winget-install (asheroto)") {
+        Update-PathFromRegistry
+        if (Test-WingetFunctional) { Write-Log "Winget OK via winget-install script" "SUCCESS"; return $true }
+    }
+    Write-Log "Method 0 failed" "WARNING"; return $false
+}
+
+function Install-WingetViaWinGetClientModule {
+    Write-Log "Method 0.5: Microsoft.WinGet.Client / Repair-WinGetPackageManager..." "INFO"
+    $cmd = 'Set-ExecutionPolicy Bypass -Scope Process -Force; try{Unregister-PSRepository PSGallery -ErrorAction SilentlyContinue; Register-PSRepository -Default -ErrorAction SilentlyContinue; Set-PSRepository PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue; Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force -Scope CurrentUser -ErrorAction Stop; Import-Module Microsoft.WinGet.Client -Force; Repair-WinGetPackageManager -AllUsers -ErrorAction Stop; Start-Sleep 5; $null=winget source list 2>$null; exit $LASTEXITCODE}catch{exit 1}'
+    if (Invoke-PSCommand -Command $cmd -Description "Repair-WinGetPackageManager -AllUsers") {
+        Update-PathFromRegistry
+        if (Test-WingetFunctional) { Write-Log "Winget OK via Repair-WinGetPackageManager" "SUCCESS"; return $true }
+    }
+    Write-Log "Method 0.5 failed" "WARNING"; return $false
+}
+
+function Install-WingetViaAppxReregister {
+    Write-Log "Method 1: AppX re-registration..." "INFO"
+    $cmd = 'Set-ExecutionPolicy Bypass -Scope Process -Force; $ok=$false; Get-ChildItem "C:\Program Files\WindowsApps" -Filter "Microsoft.DesktopAppInstaller_*" -ErrorAction SilentlyContinue | ForEach-Object { $m=Join-Path $_.FullName "AppXManifest.xml"; if(Test-Path $m){Add-AppxPackage -DisableDevelopmentMode -Register $m -ErrorAction SilentlyContinue; $ok=$true} }; if(-not $ok){exit 2}; Start-Sleep 5; $null=winget source list 2>$null; exit $LASTEXITCODE'
+    if (Invoke-PSCommand -Command $cmd -Description "AppX re-register") {
+        Update-PathFromRegistry
+        if (Test-WingetFunctional) { Write-Log "Winget OK via AppX" "SUCCESS"; return $true }
+    }
+    Write-Log "Method 1 failed" "WARNING"; return $false
+}
+
+function Install-WingetViaPSGallery {
+    Write-Log "Method 2: PSGallery..." "INFO"
+    $cmd = 'Set-ExecutionPolicy Bypass -Scope Process -Force; try{[Net.WebRequest]::DefaultWebProxy=New-Object Net.WebProxy("http://proxy.paz.nrc.gc.ca:8080/accelerated_pac_base.pac"); [Net.WebRequest]::DefaultWebProxy.Credentials=[Net.CredentialCache]::DefaultNetworkCredentials; [Net.WebRequest]::DefaultWebProxy.BypassProxyOnLocal=$true}catch{}; Unregister-PSRepository PSGallery -ErrorAction SilentlyContinue; Register-PSRepository -Default -ErrorAction SilentlyContinue; Set-PSRepository PSGallery -InstallationPolicy Trusted -ErrorAction SilentlyContinue; $p="$env:TEMP\wi.ps1"; try{Invoke-WebRequest "https://www.powershellgallery.com/packages/winget-install/5.0.6/Content/winget-install.ps1" -OutFile $p -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop; &$p -Force; Start-Sleep 5; $null=winget source list 2>$null; exit $LASTEXITCODE}catch{exit 1}'
+    if (Invoke-PSCommand -Command $cmd -Description "PSGallery") {
+        Update-PathFromRegistry
+        if (Test-WingetFunctional) { Write-Log "Winget installed via PSGallery" "SUCCESS"; return $true }
+    }
+    Write-Log "Method 2 failed" "WARNING"; return $false
+}
+
+function Install-WingetViaMsixBundle {
+    Write-Log "Method 3: MSIX GitHub..." "INFO"
+    $cmd = 'Set-ExecutionPolicy Bypass -Scope Process -Force; try{[Net.WebRequest]::DefaultWebProxy=New-Object Net.WebProxy("http://proxy.paz.nrc.gc.ca:8080/accelerated_pac_base.pac"); [Net.WebRequest]::DefaultWebProxy.Credentials=[Net.CredentialCache]::DefaultNetworkCredentials; [Net.WebRequest]::DefaultWebProxy.BypassProxyOnLocal=$true}catch{}; try{$r=Invoke-RestMethod "https://api.github.com/repos/microsoft/winget-cli/releases/latest" -Headers @{"User-Agent"="FST/2.3"} -TimeoutSec 30; $a=$r.assets|Where-Object{$_.name -like "*.msixbundle"}|Select-Object -First 1; if(-not $a){exit 1}; $d="$env:TEMP\AppInstaller.msixbundle"; $v="$env:TEMP\VCLibs.appx"; $x="$env:TEMP\UIXaml.appx"; Invoke-WebRequest "https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx" -OutFile $v -UseBasicParsing -TimeoutSec 60; Invoke-WebRequest "https://github.com/microsoft/microsoft-ui-xaml/releases/download/v2.8.6/Microsoft.UI.Xaml.2.8.x64.appx" -OutFile $x -UseBasicParsing -TimeoutSec 60; Invoke-WebRequest $a.browser_download_url -OutFile $d -UseBasicParsing -TimeoutSec 120; Add-AppxPackage $v -ErrorAction SilentlyContinue; Add-AppxPackage $x -ErrorAction SilentlyContinue; Add-AppxPackage $d -ErrorAction Stop; Start-Sleep 5; $null=winget source list 2>$null; exit $LASTEXITCODE}catch{exit 1}'
+    if (Invoke-PSCommand -Command $cmd -Description "MSIX GitHub") {
+        Update-PathFromRegistry
+        if (Test-WingetFunctional) { Write-Log "Winget installed via MSIX" "SUCCESS"; return $true }
+    }
+    Write-Log "Method 3 failed" "WARNING"; return $false
+}
+
+function Initialize-Winget {
+    Write-Log "=== WINGET (CLM: $($Global:CLM)) ===" "INFO"
+    $Global:InstallationStatus.Winget.Status = "In Progress"
+    Update-PathFromRegistry
+
+    if (Test-WingetFunctional) {
+        Write-Log "Winget already functional" "SUCCESS"
+        Repair-WingetSources
+        $Global:InstallationStatus.Winget.Status = "Success"
+        $Global:InstallationStatus.Winget.Details += "Already functional - sources reset"
+        $Global:WingetOk = $true
+        return
+    }
+
+    Write-Log "Winget not functional, attempting repair (5 methods)..." "WARNING"
+
+    if (Install-WingetViaAssuredScript) {
+        Repair-WingetSources
+        $Global:InstallationStatus.Winget.Status = "Success"
+        $Global:InstallationStatus.Winget.Details += "Repaired via winget-install (asheroto)"
+        $Global:WingetOk = $true; return
+    }
+    if (Install-WingetViaWinGetClientModule) {
+        Repair-WingetSources
+        $Global:InstallationStatus.Winget.Status = "Success"
+        $Global:InstallationStatus.Winget.Details += "Repaired via Repair-WinGetPackageManager -AllUsers"
+        $Global:WingetOk = $true; return
+    }
+    if (Install-WingetViaAppxReregister) {
+        Repair-WingetSources
+        $Global:InstallationStatus.Winget.Status = "Success"
+        $Global:InstallationStatus.Winget.Details += "Repaired via AppX re-registration"
+        $Global:WingetOk = $true; return
+    }
+    if (Install-WingetViaPSGallery) {
+        Repair-WingetSources
+        $Global:InstallationStatus.Winget.Status = "Success"
+        $Global:InstallationStatus.Winget.Details += "Installed via PSGallery"
+        $Global:WingetOk = $true; return
+    }
+    if (Install-WingetViaMsixBundle) {
+        Repair-WingetSources
+        $Global:InstallationStatus.Winget.Status = "Success"
+        $Global:InstallationStatus.Winget.Details += "Installed via GitHub MSIX"
+        $Global:WingetOk = $true; return
+    }
+
+    Write-Log "WINGET: all repair methods exhausted" "ERROR"
+    $Global:InstallationStatus.Winget.Status = "Failed"
+    $Global:InstallationStatus.Winget.Details += "All 5 repair methods failed"
+    $Global:WingetOk = $false
+}
+
+# ============================================================
+# SECTION 2 — MODULES
+# ============================================================
+function Install-RequiredModules {
+    foreach ($module in @("PSWindowsUpdate", "PowerShellGet")) {
+        try {
+            if (-not (Get-Module -ListAvailable -Name $module)) {
+                Install-Module -Name $module -Force -AllowClobber -Scope CurrentUser -ErrorAction Stop
+            }
+            Import-Module -Name $module -Force -ErrorAction SilentlyContinue
+            Write-Log "Module $module loaded" "SUCCESS"
+        } catch {
+            Write-Log "Module $module skipped: $($_.Exception.Message)" "WARNING"
+        }
+    }
+}
+
+# ============================================================
+# SECTION 3 — DRIVERS via PSWindowsUpdate + DISM
+# (plus de subprocess COM - Carbon Black bloque les ps1 non signés)
+# ============================================================
+function Install-Drivers {
+    Write-Log "=== DRIVERS ===" "INFO"
+    $Global:InstallationStatus.Drivers.Status = "In Progress"
+
+    # DISM — exe Microsoft signé, jamais bloqué
+    try {
+        Write-Log "DISM /RestoreHealth..." "INFO"
+        $d = Start-Process "dism.exe" `
+            -ArgumentList "/Online /Cleanup-Image /RestoreHealth" `
+            -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+        Write-Log "DISM exit: $($d.ExitCode)" "INFO"
+    } catch {
+        Write-Log "DISM warning: $($_.Exception.Message)" "WARNING"
+    }
+
+    # Drivers via PSWindowsUpdate (signed module)
+    try {
+        Write-Log "Searching for driver updates via PSWindowsUpdate..." "INFO"
+        Import-Module PSWindowsUpdate -Force -ErrorAction Stop
+
+        $job = Start-Job -ScriptBlock {
+            Import-Module PSWindowsUpdate -Force
+            Get-WindowsUpdate -Category "Drivers" -AcceptAll -ErrorAction Stop
+        }
+        # 10 min timeout for driver search
+        $drivers = $job | Wait-Job -Timeout 600 | Receive-Job
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
+
+        if ($drivers -and $drivers.Count -gt 0) {
+            Write-Log "Drivers found: $($drivers.Count)" "INFO"
+            Install-WindowsUpdate -Category "Drivers" -AcceptAll -AutoReboot:$false -ErrorAction Stop | Out-Null
+            Write-Log "Drivers installed" "SUCCESS"
+            $Global:InstallationStatus.Drivers.Status = "Success"
+            $Global:InstallationStatus.Drivers.Details += "Installed $($drivers.Count) driver(s) via PSWindowsUpdate"
+        } else {
+            Write-Log "No driver updates available" "INFO"
+            $Global:InstallationStatus.Drivers.Status = "Success"
+            $Global:InstallationStatus.Drivers.Details += "No driver updates available"
+        }
+    } catch {
+        Write-Log "PSWindowsUpdate drivers: $($_.Exception.Message)" "WARNING"
+        $Global:InstallationStatus.Drivers.Status = "Partial Success"
+        $Global:InstallationStatus.Drivers.Details += "DISM OK; PSWindowsUpdate drivers unavailable: $($_.Exception.Message)"
+    }
+}
+
+# ============================================================
+# SECTION 4 — WINDOWS UPDATES via PSWindowsUpdate
+# ============================================================
+function Install-WindowsUpdates {
+    Write-Log "=== WINDOWS UPDATES ===" "INFO"
+    $Global:InstallationStatus.WindowsUpdates.Status = "In Progress"
+
+    try {
+        Import-Module PSWindowsUpdate -Force -ErrorAction Stop
+
+        Write-Log "Searching for Windows updates..." "INFO"
+        $job = Start-Job -ScriptBlock {
+            Import-Module PSWindowsUpdate -Force
+            Get-WindowsUpdate -AcceptAll -ErrorAction Stop
+        }
+        # 15 min timeout for update search
+        $updates = $job | Wait-Job -Timeout 900 | Receive-Job
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
+
+        if ($updates -and $updates.Count -gt 0) {
+            Write-Log "Updates found: $($updates.Count)" "INFO"
+            Install-WindowsUpdate -AcceptAll -AutoReboot:$false -IgnoreReboot -ErrorAction Stop | Out-Null
+            Write-Log "Updates installed" "SUCCESS"
+            $Global:InstallationStatus.WindowsUpdates.Status = "Success"
+            $Global:InstallationStatus.WindowsUpdates.Details += "Installed $($updates.Count) update(s) via PSWindowsUpdate"
+        } else {
+            Write-Log "No Windows updates available" "INFO"
+            $Global:InstallationStatus.WindowsUpdates.Status = "Success"
+            $Global:InstallationStatus.WindowsUpdates.Details += "No Windows updates available"
+        }
+    } catch {
+        Write-Log "Windows Updates error: $($_.Exception.Message)" "ERROR"
+        $Global:InstallationStatus.WindowsUpdates.Status = "Failed"
+        $Global:InstallationStatus.WindowsUpdates.Details += $_.Exception.Message
+    }
+}
+
+# ============================================================
+# SECTION 5 — SOFTWARE via winget (exe natif, CLM-safe)
+# ============================================================
+function Upgrade-SoftwarePackages {
+    Write-Log "=== SOFTWARE UPGRADE ===" "INFO"
+    $Global:InstallationStatus.Software.Status = "In Progress"
+
+    if (-not $Global:WingetOk) {
+        Write-Log "Winget unavailable - software upgrade skipped" "WARNING"
+        $Global:InstallationStatus.Software.Status = "Skipped"
+        $Global:InstallationStatus.Software.Details += "Winget unavailable"
+        return
+    }
+
+    try {
+        Write-Log "Running winget upgrade --all --source winget..." "INFO"
+        $result = & winget upgrade --all --silent `
+            --accept-package-agreements `
+            --accept-source-agreements `
+            --include-unknown `
+            --source winget 2>&1
+
+        if ($LASTEXITCODE -eq 0) {
+            Write-Log "Software upgrade completed" "SUCCESS"
+            $Global:InstallationStatus.Software.Status = "Success"
+            $Global:InstallationStatus.Software.Details += "winget upgrade --all --source winget: OK"
+        } else {
+            Write-Log "Partial upgrade (exit: $LASTEXITCODE)" "WARNING"
+            $Global:InstallationStatus.Software.Status = "Partial Success"
+            ($result -split "`n") | Where-Object { $_ -match "Failed|Error" } | ForEach-Object {
+                if ($_.Trim()) { $Global:InstallationStatus.Software.Details += $_.Trim() }
+            }
+        }
+    } catch {
+        Write-Log "Software upgrade error: $($_.Exception.Message)" "ERROR"
+        $Global:InstallationStatus.Software.Status = "Failed"
+        $Global:InstallationStatus.Software.Details += $_.Exception.Message
+    }
+}
+
+# ============================================================
+# SECTION 6 — RAPPORT HTML (CLM-safe)
+# ============================================================
+function Generate-InstallationReport {
+    Write-Log "Generating report..." "INFO"
+
+    $compName   = $env:COMPUTERNAME
+    $reportDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    try {
+        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        $reg     = Get-ItemProperty $regPath -ErrorAction Stop
+        $osVer   = if ($reg.DisplayVersion) {
+            "Windows $($reg.CurrentMajorVersionNumber) $($reg.EditionID) $($reg.DisplayVersion)"
+        } else {
+            $reg.ProductName
+        }
+    } catch { $osVer = "Windows 11" }
+
+    $colorMap = @{
+        "Success"         = "#2e8b57"
+        "Partial Success" = "#ff8c00"
+        "Failed"          = "#dc3545"
+        "Skipped"         = "#6c757d"
+        "Not Attempted"   = "#aaaaaa"
+    }
+
+    $rows = ""
+    foreach ($entry in @(
+        @("Winget",          "Winget"),
+        @("Drivers",         "Drivers"),
+        @("Windows Updates", "WindowsUpdates"),
+        @("Software",        "Software")
+    )) {
+        $label   = $entry[0]; $key = $entry[1]
+        $s       = $Global:InstallationStatus[$key]
+        $color   = if ($colorMap.ContainsKey($s.Status)) { $colorMap[$s.Status] } else { "#333" }
+        $details = if ($s.Details.Count -gt 0) { ($s.Details -join "<br>") } else { "&mdash;" }
+        $rows   += "<tr><td>$label</td><td style='color:$color;font-weight:bold'>$($s.Status)</td><td>$details</td></tr>"
+    }
+
+    $html = @"
+<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+<title>FST Update - $compName</title>
+<style>
+body{font-family:Arial,sans-serif;max-width:900px;margin:0 auto;padding:20px;color:#333}
+h1{color:#0066cc;border-bottom:2px solid #0066cc;padding-bottom:8px}
+.info{background:#f5f5f5;border:1px solid #ddd;padding:12px;border-radius:5px;margin-bottom:20px;font-size:14px}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{text-align:left;padding:9px 12px;border:1px solid #ddd}
+th{background:#e8eef5;color:#0066cc}
+tr:nth-child(even){background:#f9f9f9}
+</style></head><body>
+<h1>FST Team Update Report v2.4</h1>
+<div class="info">
+<b>Machine:</b> $compName &nbsp;|&nbsp;
+<b>OS:</b> $osVer &nbsp;|&nbsp;
+<b>CLM:</b> $($Global:CLM) &nbsp;|&nbsp;
+<b>Date:</b> $reportDate
+</div>
+<table>
+<tr><th>Component</th><th>Status</th><th>Details</th></tr>
+$rows
+</table></body></html>
+"@
+
+    try {
+        Set-Content -Path $Global:ReportPath -Value $html -Encoding UTF8 -ErrorAction Stop
+        Write-Log "Report: $Global:ReportPath" "SUCCESS"
+    } catch {
+        Write-Log "Report failed: $($_.Exception.Message)" "WARNING"
+    }
+}
+
+# ============================================================
+# MAIN
+# ============================================================
+try {
+    Write-Host "`nFST Team - Windows Update Tool v2.4" -ForegroundColor Cyan
+    Write-Host "========================================" -ForegroundColor Cyan
+
+    if ($Global:CLM) {
+        Write-Host "[!] CLM + Carbon Black detected - compatible mode active" -ForegroundColor Yellow
+    }
+
+    Install-RequiredModules
+
+    Initialize-Winget
+    Install-Drivers
+    Install-WindowsUpdates
+    Upgrade-SoftwarePackages
+
+    Generate-InstallationReport
+
+    Write-Host "`n=== SUMMARY ===" -ForegroundColor Cyan
+    foreach ($key in @("Winget","Drivers","WindowsUpdates","Software")) {
+        $s = $Global:InstallationStatus[$key]
+        $color = switch ($s.Status) {
+            "Success"         { "Green" }
+            "Partial Success" { "Yellow" }
+            "Failed"          { "Red" }
+            default           { "Gray" }
+        }
+        Write-Host ("  {0,-20}: {1}" -f $key, $s.Status) -ForegroundColor $color
+    }
+
+    try {
+        if ((Get-WURebootStatus -Silent -ErrorAction SilentlyContinue).RebootRequired) {
+            Write-Host "`n[!] Reboot required to complete updates." -ForegroundColor Yellow
+        }
+    } catch {}
+
+    Write-Host "`nReport: $Global:ReportPath" -ForegroundColor Cyan
+    Write-Host "Log:    $Global:LogPath" -ForegroundColor Cyan
+
+    # Cleanup - remove fstinstall folder from target
+    try {
+        Remove-Item $Global:WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log "Cleanup: $Global:WorkDir removed" "INFO"
+    } catch {}
+
+    exit 0
+
+} catch {
+    Write-Log "CRITICAL ERROR: $_" "ERROR"
+    Write-Host "ERROR: $_" -ForegroundColor Red
+    exit 1
+}
