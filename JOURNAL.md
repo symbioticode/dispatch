@@ -106,3 +106,40 @@
 3. Tester compilation OF8 sur machine 16 GB.
 4. Deployer OF12 pour Maude via `openfoam12_install_apt.sh`.
 5. Reprendre DISP-WSL-002 : valider tache planifiee sur machine cliente.
+
+---
+
+## 2026-09-11 -- Session N : DISP-WINGET-001 -- C2 NRC052228 et decision O1.3
+
+### Realise
+- C1 (DryRun) valide sur dispatch-02 (9/9 fonctions, parse PASS).
+- Paquet sprint3 applique sur GitLab (commit `7f72c92`, base `83d235d`),
+  puis bundle `dispatch-main-7f72c92.bundle` livre a Codex, miroir GitHub
+  synchronise exactement (HEAD `7f72c92`, arbre `26f7f11f`, fast-forward).
+- C2 reel sur **NRC052228** via `run-winget-method-remote.txt` (staging +
+  PsExec SYSTEM) : winget absent avant, **Method0 (assured script) reussie**,
+  winget fonctionnel `v1.29.290` apres, PsExec exit 0, JSON distant/local
+  SHA-256 identiques.
+- **NRC022762** : aucun test d'execution (aucune mutation) -- canal SMB admin
+  refusee (IPC$/C$ `Access is denied`, compte `frontline` sous IP), TCP/445 OK.
+
+### Deviances actees (validees Andrei)
+- NRC052228 etait jointe a `ds.nrc.ca` lors de l'execution C2 : resultat
+  classe `srn-conforme-post-domain-join`, capture pre-jonction NON reproductible
+  (revoir O8 comme mission separee). Ordre C2 adapte (NRC052228 en premier) a la
+  demande explicite d'Andrei.
+- Decision **O1.3 : chemin winget CONSERVE** (evidence post-jonction acquise).
+- Strategie operationnelle : preparation APRES jonction = chemin nominal
+  (ds.nrc.ca / res.nrc.gc.ca) ; CORP = etape manuelle ; hors domaine =
+  non valide/experimental. See `Dispatch-Plan-Prochains-Sprints.md` section 1.3.
+
+### Livrables C2
+- Rapport : `docs/_work/winget-method-remote/NRC052228/req-disp-winget-001-c2-NRC052228-REPONSE.txt` (SHA `F9CA5E52...`)
+- JSON : `docs/_work/winget-method-remote/NRC052228/winget-method-20260911-174621-NRC052228.json` (SHA `EA02EE15...`)
+
+### Prochaine etape
+1. Validation par Andrei des livrables C2 (rapport + JSON + hashes).
+2. Apres feu vert : commit documentation (plan 1.3, mission, JOURNAL),
+   puis synchronisation GitLab/GitHub via le canal relais.
+3. Publier KBM+ (reportee) avec nommage des articles Jour 1-4 / numerotation.
+4. Ouvrir revision O8 (capture pre-jonction image SRN vierge) en mission separee.
