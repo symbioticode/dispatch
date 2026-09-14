@@ -172,3 +172,16 @@
 - `run-fstupdate-remote.txt` a ete parse et cable uniquement. Il n'a jamais ete
   execute. Toute preparation reelle reste soumise a une mission et une
   confirmation de cible distinctes.
+
+### UI v0.7.1 - retour d'execution longue
+- Ajout d'un indicateur anime et d'un compteur de temps pour les jobs en cours.
+- `prep-run` affiche explicitement une duree normale de 20 a 30 minutes et
+  demande de patienter lorsque le runner ne produit pas encore de nouveau log.
+- Ajout d'un bouton Reset qui efface le formulaire, le statut et les logs dans
+  le navigateur sans interrompre le processus distant actif.
+- `startedAt` est maintenant retourne par `/status/{jobId}` pour calculer la
+  duree ecoulee cote navigateur.
+- TODO D-SIG : conserver cette mesure comme future dimension de fiabilite et
+  de diagnostic. Le signal structure devra utiliser les timestamps serveur et
+  distinguer duree totale, execution distante et finalisation/rapatriement;
+  le compteur visuel du navigateur n'est pas une preuve suffisante a lui seul.

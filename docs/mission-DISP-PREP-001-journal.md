@@ -63,6 +63,15 @@ An isolated local listener served Dispatch v0.7.0.
 
 No preparation runner or installer was started by C3.
 
+### Follow-up instrumentation
+
+The elapsed job duration is operationally valuable for D-SIG reliability and
+field diagnosis. A future schema revision should emit server-derived duration
+fields rather than scrape the UI counter. It should distinguish total job
+duration, remote process execution, and finalization/artifact retrieval. This
+is an explicit follow-up and is not silently inferred as part of the current
+D-SIG score.
+
 ## Defects found and corrected
 
 1. `Test-WingetFunctionalBounded` originally allowed native `winget source
