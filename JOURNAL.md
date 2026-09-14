@@ -143,3 +143,32 @@
    puis synchronisation GitLab/GitHub via le canal relais.
 3. Publier KBM+ (reportee) avec nommage des articles Jour 1-4 / numerotation.
 4. Ouvrir revision O8 (capture pre-jonction image SRN vierge) en mission separee.
+
+---
+
+## 2026-09-14 -- DISP-PREP-001 -- UI preparation et verification decouplee
+
+### Realise
+- Ajout de `fst-verify.txt` et `prep-catalog.json` a la racine, avec runners
+  read-only et fstupdate sous `scripts/lab-vm`.
+- C1 local sur NRC023499 : JSON valide, winget fonctionnel `v1.29.290`, aucune
+  mutation.
+- C2 read-only sur NRC052228 sous SYSTEM : JSON distant/local identique,
+  winget fonctionnel `v1.29.290`, aucune mutation.
+- `server.txt` v0.7.0 : routes `/prep/verify` et `/prep/run`, nouveaux types de
+  job, polling des artefacts et section UI de preparation post-reimaging.
+- C3 local : `/prep/verify` retourne 202 puis success; `/prep/run` refuse les
+  postes operateur avant creation de job.
+
+### Bugs trouves et corriges
+- La sortie de `winget source list` polluait `Receive-Job` et transformait
+  `winget.functional` en tableau. La sortie native est maintenant supprimee et
+  un seul code entier est retourne.
+- Les lignes de journal lues a distance conservaient leurs proprietes ETS de
+  remoting; leur serialisation produisait un JSON invalide de taille excessive.
+  Chaque ligne est maintenant convertie explicitement en chaine avant JSON.
+
+### Limite de mission
+- `run-fstupdate-remote.txt` a ete parse et cable uniquement. Il n'a jamais ete
+  execute. Toute preparation reelle reste soumise a une mission et une
+  confirmation de cible distinctes.
