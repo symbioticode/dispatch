@@ -1,0 +1,368 @@
+# DISPATCH-25H2 console - lightweight fleet checks + Windows 11 25H2 orchestration
+# Start (operator node, FullLanguage):
+#   $env:DISPATCH_ROOT = (Get-Location).Path
+#   $env:DISPATCH_PSEXEC_PATH = 'C:\ApprovedTools\PsExec64.exe'
+#   Get-Content .\scripts\zone25h2\h25-console.txt -Raw -Encoding ASCII | Invoke-Expression
+# Then open http://localhost:8081/ (through the SSH tunnel if the node is remote).
+#
+# Optional environment:
+#   DISPATCH_H25_PORT=8081            DISPATCH_H25_DOMAINS=DSNRCCA,RES   (only load these domains)
+#   DISPATCH_H25_MACHINES=<csv path>  DISPATCH_H25_MAX_CONCURRENT=4
+#   DISPATCH_H25_ALLOW_UPGRADE=true   (without it the Upgrade button stays disabled server-side)
+#   DISPATCH_H25_SIMULATE=true        (no network: synthetic results to test the UI)
+#   DISPATCH_PS_EXE=powershell.exe    (child process executable)
+# ASCII only. Never serves media or credentials. Real actions need an exact confirmation string.
+
+$ErrorActionPreference = 'Stop'
+$h25Version = '0.1.0'
+$port = if ($env:DISPATCH_H25_PORT -match '^\d+$') { [int]$env:DISPATCH_H25_PORT } else { 8081 }
+$root = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
+$zoneDir = Join-Path (Join-Path $root 'scripts') 'zone25h2'
+$runnerPath = Join-Path $zoneDir 'h25-run-remote.txt'
+$configPath = Join-Path $zoneDir 'h25-config.json'
+$csvPath = if ($env:DISPATCH_H25_MACHINES) { $env:DISPATCH_H25_MACHINES } else { Join-Path $zoneDir 'zone2-machines.csv' }
+$stateRoot = Join-Path (Join-Path $root '_work') 'h25'
+$jobsRoot = Join-Path $stateRoot 'jobs'
+$statePath = Join-Path $stateRoot 'state.json'
+$psExe = if ($env:DISPATCH_PS_EXE) { $env:DISPATCH_PS_EXE } else { 'powershell.exe' }
+$simulate = ($env:DISPATCH_H25_SIMULATE -match '^(1|true|yes)$')
+$allowUpgrade = ($env:DISPATCH_H25_ALLOW_UPGRADE -match '^(1|true|yes)$')
+$isWindowsHost = ($env:OS -eq 'Windows_NT')
+$allowedDomains = @($env:DISPATCH_H25_DOMAINS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+New-Item -ItemType Directory -Path $jobsRoot -Force | Out-Null
+
+$config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+$maxConcurrent = if ($env:DISPATCH_H25_MAX_CONCURRENT -match '^\d+$') { [int]$env:DISPATCH_H25_MAX_CONCURRENT } else { [int]$config.maxConcurrent }
+$operatorNames = @($config.operatorHosts) + @($env:COMPUTERNAME) | Where-Object { $_ } | ForEach-Object { ($_ -replace '-', '').ToUpper() }
+$excluded = @{}
+foreach ($e in @($config.excludedHosts)) { $excluded[($e.name -replace '-', '').ToUpper()] = $e.reason }
+
+# ------------------------------------------------------------------ inventory
+$Global:Machines = [ordered]@{}
+foreach ($r in @(Import-Csv -LiteralPath $csvPath)) {
+    if ($allowedDomains.Count -gt 0 -and ($allowedDomains -notcontains $r.Domain)) { continue }
+    if (-not $r.Name) { continue }
+    $Global:Machines[$r.Name] = [ordered]@{
+        name = $r.Name; domain = $r.Domain; location = $r.Location; model = $r.Model
+        sheetFreeGB = $r.SheetFreeGB; sheet = $r.Sheet
+        state = 'idle'; lastAction = ''; verdict = ''; status = ''; action = ''; detail = ''
+        build = ''; freeGB = ''; checkedAt = ''; jobId = ''; dryRun = $false
+    }
+}
+if (Test-Path -LiteralPath $statePath) {
+    try {
+        foreach ($s in @(Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json)) {
+            if (-not $Global:Machines.Contains($s.name)) { continue }
+            $m = $Global:Machines[$s.name]
+            foreach ($k in @('lastAction', 'verdict', 'status', 'action', 'detail', 'build', 'freeGB', 'checkedAt')) { $m[$k] = $s.$k }
+        }
+    } catch { }
+}
+$Global:Queue = @()
+$Global:Running = @()
+
+function Save-State { @($Global:Machines.Values) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statePath -Encoding ASCII }
+function ConvertTo-Quoted { param([string]$Value) return ("'" + ($Value -replace "'", "''") + "'") }
+function Get-Candidates { param([string]$Name) $s = $Name -replace '-', ''; $l = @($s); if ($s -ne $Name) { $l += $Name }; return ($l -join ',') }
+function Get-CheckByName { param($T, [string]$Name) return @($T.checks | Where-Object { $_.Name -eq $Name } | Select-Object -First 1)[0] }
+
+function Get-H25Disposition {
+    param([string]$Action, $Res)
+    if (-not $Res.ok) {
+        switch ($Res.errorKind) {
+            'unreachable'    { return @('Offline / unreachable', 'Retry later, or check manually (not reachable from this operator)') }
+            'access_denied'  { return @('Access denied (admin share)', 'Check admin rights or handle manually') }
+            'dns_unresolved' { return @('Name not resolved', 'Check hostname in asset inventory') }
+            default          { return @(('Error: ' + $Res.errorKind), ('' + $Res.message)) }
+        }
+    }
+    $t = $Res.target
+    if ($Action -eq 'triage') {
+        $v = '' + $t.verdict
+        if ($v -eq 'ALREADY_25H2') { return @('Upgraded - 25H2', 'Remove from M24 list') }
+        if ($v -eq 'READY') { return @('Ready for 25H2', 'Schedule upgrade') }
+        $disk = Get-CheckByName $t 'Disk space C:'
+        $bad = @($t.checks | Where-Object { $_.Status -eq 'FAIL' } | ForEach-Object { $_.Name })
+        $warn = @($t.checks | Where-Object { $_.Status -eq 'WARN' -and $_.Name -ne 'OS version' } | ForEach-Object { $_.Name })
+        if ($v -eq 'NOT_READY') {
+            if ($disk -and $disk.Status -eq 'FAIL') {
+                $gb = ''
+                if ($disk.Detail -match '^([\d.,]+) GB free') { $gb = ' (' + $Matches[1] + ' GB)' }
+                if ($bad.Count -eq 1) { return @(('Low disk' + $gb), 'Run Free disk space, then re-check') }
+                return @(('Not ready: ' + ($bad -join ', ')), 'Fix blocking items (hardware items need manual handling)')
+            }
+            return @(('Not ready: ' + ($bad -join ', ')), 'Fix blocking items (hardware items need manual handling)')
+        }
+        return @(('Ready with warnings: ' + ($warn -join ', ')), 'Reboot / run fstupdate.txt, then re-check')
+    }
+    if ($Action -eq 'cleanup') {
+        $after = '' + $t.freeGBAfter
+        return @(('Cleanup done: ' + $t.freedGB + ' GB freed (' + $after + ' GB free)'), 'Re-run Check')
+    }
+    if ($Action -eq 'upgrade') {
+        $st = '' + $t.state
+        if ($st -eq 'LAUNCHED') { return @('Upgrade launched', 'Wait, then Status; user must reboot') }
+        if ($st -eq 'INSTALLED_REBOOT_REQUIRED') { return @('Enablement package installed', 'User must reboot, then Check') }
+        if ($st -eq 'INSTALLED') { return @('Enablement package installed', 'Check') }
+        if ($st -eq 'DRYRUN_OK') { return @('Upgrade dry run OK', 'Run real upgrade when authorized') }
+        if ($st -eq 'BLOCKED') { return @(('Upgrade blocked: ' + (@($t.blocked) -join '; ')), 'Resolve blockers, re-check') }
+        return @(('Upgrade failed: ' + $t.error), 'Investigate target log')
+    }
+    if ($Action -eq 'status') {
+        $st = '' + $t.state
+        if ($st -eq 'UPGRADED') { return @('Upgraded - 25H2', 'Run Finalize, then remove from M24 list') }
+        if ($st -eq 'SETUP_RUNNING') { return @('Setup running', 'Wait') }
+        if ($st -eq 'REBOOT_PENDING') { return @('Reboot pending', 'User must reboot') }
+        return @('No upgrade in progress', 'Check')
+    }
+    if ($Action -eq 'finalize') { return @(('Finalize: ' + $t.state), 'Check') }
+    return @('', '')
+}
+
+function Complete-H25Job {
+    param($Job)
+    $rec = $Global:Machines[$Job.name]
+    $resFile = Join-Path $Job.dir 'result.json'
+    $res = $null
+    if (Test-Path -LiteralPath $resFile) { try { $res = Get-Content -LiteralPath $resFile -Raw | ConvertFrom-Json } catch { $res = $null } }
+    if (-not $res) { $res = [pscustomobject]@{ ok = $false; errorKind = 'runner_error'; message = 'No result file produced (see job log)'; target = $null } }
+    $d = Get-H25Disposition $Job.action $res
+    $rec.state = $(if ($res.ok) { 'done' } else { 'failed' })
+    $rec.lastAction = $Job.action
+    $rec.status = $d[0]; $rec.action = $d[1]; $rec.detail = '' + $res.message
+    if ($Job.action -eq 'triage') { $rec.checkedAt = (Get-Date).ToUniversalTime().ToString('o') }
+    if ($res.ok -and $Job.action -eq 'cleanup' -and -not $Job.dryRun) { $rec.verdict = '' }
+    if ($res.ok -and $res.target) {
+        if ($Job.action -eq 'triage') {
+            $rec.verdict = '' + $res.target.verdict
+            $rec.build = '' + $res.target.os.Build
+            $disk = Get-CheckByName $res.target 'Disk space C:'
+            if ($disk -and $disk.Detail -match '^([\d.,]+) GB free') { $rec.freeGB = $Matches[1] }
+        } elseif ($Job.action -eq 'cleanup') { $rec.freeGB = '' + $res.target.freeGBAfter }
+        elseif ($res.target.build) { $rec.build = '' + $res.target.build }
+    }
+    Save-State
+}
+
+function Start-H25Process {
+    param($Job)
+    $dir = Join-Path $jobsRoot $Job.id
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $Job.dir = $dir
+    $log = Join-Path $dir 'job.log'
+    $envs = [ordered]@{
+        DISPATCH_ROOT = $root; DISPATCH_TARGET = $Job.name; DISPATCH_H25_CANDIDATES = (Get-Candidates $Job.name)
+        DISPATCH_PSEXEC_PATH = ('' + $env:DISPATCH_PSEXEC_PATH); DISPATCH_H25_ACTION = $Job.action
+        DISPATCH_H25_DRY_RUN = $(if ($Job.dryRun) { 'true' } else { 'false' }); DISPATCH_H25_RESULT_DIR = $dir
+        DISPATCH_H25_SIMULATE = $(if ($simulate) { 'true' } else { 'false' }); DISPATCH_H25_MEDIA_ID = ('' + $Job.mediaId)
+        DISPATCH_H25_SKIP_SFC = $(if ($Job.fullTriage) { 'false' } else { 'true' })
+        DISPATCH_H25_CLEAN_USER_TEMP = $(if ($Job.userTemp) { 'true' } else { 'false' })
+    }
+    $cmd = (($envs.GetEnumerator() | ForEach-Object { '$env:' + $_.Key + '=' + (ConvertTo-Quoted ('' + $_.Value)) + ';' }) -join '') +
+        'Get-Content -LiteralPath ' + (ConvertTo-Quoted $runnerPath) + ' -Raw -Encoding ASCII|Invoke-Expression'
+    $sp = @{
+        FilePath = $psExe; ArgumentList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $cmd)
+        RedirectStandardOutput = $log; RedirectStandardError = ($log + '.err'); PassThru = $true
+    }
+    if ($isWindowsHost) { $sp.WindowStyle = 'Hidden' }
+    $p = Start-Process @sp
+    $Job.pid = $p.Id
+    $rec = $Global:Machines[$Job.name]
+    $rec.state = 'running'; $rec.jobId = $Job.id
+    $Global:Running += $Job
+}
+
+function Update-H25Queue {
+    foreach ($j in @($Global:Running)) {
+        if (-not (Get-Process -Id $j.pid -ErrorAction SilentlyContinue)) {
+            Complete-H25Job $j
+            $Global:Running = @($Global:Running | Where-Object { $_.id -ne $j.id })
+        }
+    }
+    while ((@($Global:Running).Count -lt $maxConcurrent) -and (@($Global:Queue).Count -gt 0)) {
+        $next = $Global:Queue[0]
+        $Global:Queue = @($Global:Queue | Select-Object -Skip 1)
+        try { Start-H25Process $next } catch {
+            $rec = $Global:Machines[$next.name]; $rec.state = 'failed'; $rec.status = 'Error: could not start runner'; $rec.detail = $_.Exception.Message
+        }
+    }
+}
+
+# ------------------------------------------------------------------ run request
+function Add-H25Run {
+    param($Body)
+    $action = '' + $Body.action
+    if ($action -notin @('triage', 'status', 'cleanup', 'upgrade', 'finalize')) { throw 'Invalid action.' }
+    $names = @($Body.names | Where-Object { $_ })
+    if ($names.Count -eq 0) { throw 'No machine selected.' }
+    $dry = $true
+    if ($action -in @('triage', 'status')) { $dry = $false } elseif ($Body.dryRun -eq $false) { $dry = $false }
+    if (-not $dry) {
+        $required = '{0}:{1}' -f $action.ToUpper(), $names.Count
+        if ($action -in @('cleanup', 'upgrade', 'finalize') -and ('' + $Body.confirmation) -cne $required) { throw ('Confirmation required: type ' + $required) }
+    }
+    if ($action -eq 'upgrade' -and -not $dry -and -not $allowUpgrade) { throw 'Real upgrade is disabled on this console (DISPATCH_H25_ALLOW_UPGRADE is not true).' }
+    if ($action -eq 'upgrade' -and $simulate -and -not $dry) { throw 'Refusing real upgrade in simulation mode.' }
+
+    $queued = @(); $skipped = @()
+    foreach ($n in $names) {
+        if (-not $Global:Machines.Contains($n)) { $skipped += @{ name = $n; reason = 'unknown machine' }; continue }
+        $rec = $Global:Machines[$n]
+        $key = ($n -replace '-', '').ToUpper()
+        if ($operatorNames -contains $key) { $skipped += @{ name = $n; reason = 'operator host: never a target' }; continue }
+        if ($excluded.ContainsKey($key)) { $skipped += @{ name = $n; reason = ('excluded: ' + $excluded[$key]) }; continue }
+        if ($rec.state -in @('queued', 'running')) { $skipped += @{ name = $n; reason = 'already queued or running' }; continue }
+        $media = $null
+        if ($action -eq 'upgrade') {
+            if ($rec.verdict -notin @('READY', 'ACTION_REQUIRED')) { $skipped += @{ name = $n; reason = 'needs a successful Check with no blocking item first' }; continue }
+            if (-not $rec.checkedAt -or (((Get-Date).ToUniversalTime() - [datetime]$rec.checkedAt).TotalHours -gt 24)) { $skipped += @{ name = $n; reason = 'last Check older than 24 h' }; continue }
+            $b = 0; [int]::TryParse($rec.build, [ref]$b) | Out-Null
+            $media = @($config.media | Where-Object { $b -ge [int]$_.builds.min -and $b -le [int]$_.builds.max } | Select-Object -First 1)[0]
+            if (-not $media) { $skipped += @{ name = $n; reason = ('no media entry for build ' + $rec.build) }; continue }
+            if (-not $dry) {
+                if (-not $media.sha256 -or $media.sha256 -notmatch '^[A-Fa-f0-9]{64}$') { $skipped += @{ name = $n; reason = ('media ' + $media.id + ' has no approved SHA-256') }; continue }
+                if (-not (Test-Path -LiteralPath (Join-Path $root $media.path) -PathType Leaf)) { $skipped += @{ name = $n; reason = ('media file missing on operator: ' + $media.path) }; continue }
+            }
+        }
+        $job = @{
+            id = [guid]::NewGuid().ToString('N'); name = $n; action = $action; dryRun = $dry; pid = 0; dir = ''
+            mediaId = $(if ($media) { $media.id } else { '' }); fullTriage = [bool]$Body.fullTriage; userTemp = [bool]$Body.userTemp
+        }
+        $Global:Queue += $job
+        $rec.state = 'queued'; $rec.dryRun = $dry; $rec.lastAction = $action
+        $queued += $n
+    }
+    Update-H25Queue
+    return [ordered]@{ queued = $queued; skipped = $skipped; dryRun = $dry }
+}
+
+function Get-MachinesPayload {
+    $list = @($Global:Machines.Values)
+    return [ordered]@{
+        version = $h25Version; simulate = $simulate; allowUpgrade = $allowUpgrade; maxConcurrent = $maxConcurrent
+        queued = @($Global:Queue).Count; running = @($Global:Running).Count
+        media = @($config.media | ForEach-Object { [ordered]@{ id = $_.id; type = $_.type; approved = [bool]($_.sha256 -match '^[A-Fa-f0-9]{64}$') } })
+        machines = $list
+    }
+}
+
+function Get-ExportCsv {
+    $rows = @($Global:Machines.Values | ForEach-Object {
+        [pscustomobject]@{ ComputerName = $_.name; Domain = $_.domain; Location = $_.location; Status = $_.status; Action = $_.action
+            Verdict = $_.verdict; Build = $_.build; FreeGB = $_.freeGB; CheckedUtc = $_.checkedAt }
+    })
+    return (($rows | ConvertTo-Csv -NoTypeInformation) -join "`r`n")
+}
+
+# ------------------------------------------------------------------ UI
+$uiTemplate = @'
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dispatch 25H2</title>
+<style>
+body{font-family:Segoe UI,Arial;margin:1rem;background:#111827;color:#e5e7eb;font-size:14px}
+h1{margin:.2rem 0}small,.muted{color:#9ca3af}
+.bar{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.6rem 0}
+input,select,button{font:inherit;padding:.4rem;border-radius:5px;border:1px solid #6b7280;background:#1f2937;color:#e5e7eb}
+button{background:#2563eb;border:0;color:#fff;cursor:pointer}button.sec{background:#4b5563}button.warn{background:#b45309}button.danger{background:#b91c1c}button:disabled{opacity:.4;cursor:not-allowed}
+table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #374151;padding:.3rem .45rem;text-align:left;vertical-align:top}
+th{position:sticky;top:0;background:#1f2937}tr.running td{background:#1e3a5f}tr.failed td{background:#3b1d1d}
+.ok{color:#34d399}.bad{color:#f87171}.mid{color:#fbbf24}
+#msg{white-space:pre-wrap;background:#030712;padding:.6rem;border-radius:5px;min-height:2.5rem}
+.banner{background:#92400e;padding:.4rem .7rem;border-radius:5px;margin:.4rem 0}
+</style></head><body>
+<h1>Dispatch 25H2 <small>v__VERSION__</small></h1>
+<div id="banner"></div>
+<div class="bar">
+<input id="q" placeholder="Filter name / model / status"><select id="dom"><option value="">All domains</option></select><select id="loc"><option value="">All locations</option></select>
+<label><input type="checkbox" id="onlySel"> selected only</label><span id="counts" class="muted"></span>
+</div>
+<div class="bar">
+<button id="bCheck">Check</button><button id="bClean" class="warn">Free disk space</button><button id="bUp" class="danger">Upgrade 25H2</button>
+<button id="bStat" class="sec">Status</button><button id="bFin" class="sec">Finalize</button>
+<label><input type="checkbox" id="dry" checked> Dry run (cleanup / upgrade / finalize)</label>
+<label><input type="checkbox" id="full"> full triage (SFC, slow)</label>
+<label><input type="checkbox" id="utemp"> include user temp</label>
+<a href="/export.csv"><button class="sec" type="button">Export CSV</button></a>
+</div>
+<div id="msg" class="muted">Select machines, then pick an action. Check and Status are read-only.</div>
+<table><thead><tr><th><input type="checkbox" id="all"></th><th>Name</th><th>Domain</th><th>Loc.</th><th>Model</th><th>Sheet GB</th><th>State</th><th>Build</th><th>Free GB</th><th>Status</th><th>Action to be taken</th></tr></thead><tbody id="rows"></tbody></table>
+<script>
+var rows=[],sel={},meta={};
+function $(s){return document.querySelector(s)}
+function esc(t){return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function cls(r){if(r.verdict==='ALREADY_25H2'||r.verdict==='READY')return 'ok';if(r.state==='failed'||r.verdict==='NOT_READY')return 'bad';if(r.verdict)return 'mid';return ''}
+function visible(){var q=$('#q').value.toLowerCase(),d=$('#dom').value,l=$('#loc').value,o=$('#onlySel').checked;
+return rows.filter(function(r){var h=(r.name+' '+r.model+' '+r.status+' '+r.action).toLowerCase();return(!q||h.indexOf(q)>=0)&&(!d||r.domain===d)&&(!l||r.location===l)&&(!o||sel[r.name])})}
+function fill(id,key){var s=$(id),v=s.value,seen={};rows.forEach(function(r){seen[r[key]]=1});var k=Object.keys(seen).sort();
+if(s.options.length!==k.length+1){s.innerHTML='<option value="">'+(key==='domain'?'All domains':'All locations')+'</option>'+k.map(function(x){return '<option>'+esc(x)+'</option>'}).join('');s.value=v}}
+function render(){fill('#dom','domain');fill('#loc','location');var v=visible();
+$('#rows').innerHTML=v.map(function(r){return '<tr class="'+esc(r.state)+'"><td><input type="checkbox" data-n="'+esc(r.name)+'"'+(sel[r.name]?' checked':'')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.domain)+'</td><td>'+esc(r.location)+'</td><td>'+esc(r.model)+'</td><td>'+esc(r.sheetFreeGB)+'</td><td>'+esc(r.state+(r.dryRun&&r.lastAction&&r.lastAction!=='triage'&&r.lastAction!=='status'?' (dry)':''))+'</td><td>'+esc(r.build)+'</td><td>'+esc(r.freeGB)+'</td><td class="'+cls(r)+'">'+esc(r.status)+'</td><td>'+esc(r.action)+'</td></tr>'}).join('');
+var n=Object.keys(sel).filter(function(k){return sel[k]}).length;$('#counts').textContent=v.length+' shown / '+rows.length+' total / '+n+' selected / '+meta.running+' running / '+meta.queued+' queued';
+$('#bUp').disabled=!meta.allowUpgrade;$('#bUp').title=meta.allowUpgrade?'':'Disabled: start the console with DISPATCH_H25_ALLOW_UPGRADE=true';
+$('#banner').innerHTML=(meta.simulate?'<div class="banner">SIMULATION MODE - no machine is contacted.</div>':'')}
+async function load(){try{var d=await (await fetch('/machines')).json();rows=d.machines;meta=d;render()}catch(e){$('#msg').textContent='Console unreachable: '+e.message}}
+async function run(action){var names=Object.keys(sel).filter(function(k){return sel[k]});if(!names.length){$('#msg').textContent='Select at least one machine.';return}
+var dry=$('#dry').checked,conf='';if(!dry&&(action==='cleanup'||action==='upgrade'||action==='finalize')){conf=prompt('Type '+action.toUpperCase()+':'+names.length+' to authorize this real action on '+names.length+' machine(s)','')||''}
+var r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:action,names:names,dryRun:dry,confirmation:conf,fullTriage:$('#full').checked,userTemp:$('#utemp').checked})});
+var d=await r.json();if(!r.ok){$('#msg').textContent=d.error;return}
+$('#msg').textContent='Queued '+d.queued.length+' ('+action+(d.dryRun?', dry run':'')+'). Skipped '+d.skipped.length+(d.skipped.length?':\n'+d.skipped.slice(0,12).map(function(s){return ' - '+s.name+': '+s.reason}).join('\n'):'');load()}
+$('#rows').addEventListener('change',function(e){var n=e.target.getAttribute('data-n');if(n){sel[n]=e.target.checked;render()}});
+$('#all').onchange=function(e){visible().forEach(function(r){sel[r.name]=e.target.checked});render()};
+['#q','#dom','#loc','#onlySel'].forEach(function(s){$(s).oninput=render;$(s).onchange=render});
+$('#bCheck').onclick=function(){run('triage')};$('#bClean').onclick=function(){run('cleanup')};$('#bUp').onclick=function(){run('upgrade')};$('#bStat').onclick=function(){run('status')};$('#bFin').onclick=function(){run('finalize')};
+load();setInterval(load,3000);
+</script></body></html>
+'@
+
+# ------------------------------------------------------------------ HTTP
+function Send-H25 {
+    param($Context, [int]$Code, [string]$Type, [string]$Body, [string]$Disposition)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
+    $Context.Response.StatusCode = $Code
+    $Context.Response.ContentType = $Type
+    if ($Disposition) { $Context.Response.AddHeader('Content-Disposition', $Disposition) }
+    $Context.Response.ContentLength64 = $bytes.Length
+    $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    $Context.Response.OutputStream.Close()
+}
+function Read-H25Json {
+    param($Request)
+    $reader = New-Object IO.StreamReader($Request.InputStream, $Request.ContentEncoding)
+    try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Close() }
+}
+function Invoke-H25Request {
+    param($c)
+    $path = $c.Request.Url.AbsolutePath
+    $method = $c.Request.HttpMethod
+    $json = 'application/json; charset=utf-8'
+    if ($method -eq 'GET' -and $path -eq '/') { Send-H25 $c 200 'text/html; charset=utf-8' ($uiTemplate.Replace('__VERSION__', $h25Version)); return }
+    if ($method -eq 'GET' -and $path -eq '/health') { Send-H25 $c 200 $json ((@{ status = 'ok'; service = 'dispatch-25h2'; version = $h25Version; simulate = $simulate }) | ConvertTo-Json -Compress); return }
+    if ($method -eq 'GET' -and $path -eq '/machines') { Send-H25 $c 200 $json ((Get-MachinesPayload) | ConvertTo-Json -Depth 6 -Compress); return }
+    if ($method -eq 'GET' -and $path -eq '/export.csv') { Send-H25 $c 200 'text/csv; charset=utf-8' (Get-ExportCsv) 'attachment; filename=zone25h2-status.csv'; return }
+    if ($method -eq 'POST' -and $path -eq '/run') {
+        try { Send-H25 $c 202 $json ((Add-H25Run (Read-H25Json $c.Request)) | ConvertTo-Json -Depth 5 -Compress) }
+        catch { Send-H25 $c 400 $json ((@{ error = $_.Exception.Message }) | ConvertTo-Json -Compress) }
+        return
+    }
+    Send-H25 $c 404 $json '{"error":"not_found"}'
+}
+
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add("http://localhost:$port/")
+try {
+    $listener.Start()
+    Write-Output ('H25_LISTENING=http://localhost:{0}/ machines={1} simulate={2} upgrade={3}' -f $port, $Global:Machines.Count, $simulate, $allowUpgrade)
+    $pending = $null
+    while ($listener.IsListening) {
+        if (-not $pending) { $pending = $listener.GetContextAsync() }
+        if ($pending.Wait(500)) {
+            $ctx = $pending.Result
+            $pending = $null
+            try { Invoke-H25Request $ctx } catch { try { Send-H25 $ctx 500 'application/json; charset=utf-8' ((@{ error = $_.Exception.Message }) | ConvertTo-Json -Compress) } catch { } }
+        }
+        Update-H25Queue
+    }
+} finally {
+    if ($listener.IsListening) { $listener.Stop() }
+    $listener.Close()
+    Write-Output 'H25_STOPPED'
+}

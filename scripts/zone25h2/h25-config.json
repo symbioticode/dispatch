@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "purpose": "DISPATCH-25H2 lightweight console configuration. Real upgrade stays blocked until a media entry has an approved SHA-256 and the file is present in packages/.",
+  "maxConcurrent": 4,
+  "minFreeGB": 40,
+  "operatorHosts": ["NRC023499", "NRC0", "dispatch-01", "dispatch-02"],
+  "excludedHosts": [
+    { "name": "MIS300SYNVM02", "reason": "Virtual machine/server listed in the worksheet; not a workstation target" }
+  ],
+  "media": [
+    {
+      "id": "win11-25h2-iso",
+      "type": "iso",
+      "name": "Windows 11 25H2 full media (23H2/22H2 and older Windows 11 builds)",
+      "path": "packages/win11-25h2/Win11_25H2_x64.iso",
+      "sha256": "",
+      "builds": { "min": 22000, "max": 26099 },
+      "minFreeGB": null,
+      "setupArgs": "/auto upgrade /quiet /noreboot /eula accept /dynamicupdate disable /showoobe none",
+      "status": "pending-approval",
+      "todo": "Supply the approved ISO, its SHA-256, and validate the setup arguments on a lab VM with a snapshot before any real target."
+    },
+    {
+      "id": "win11-25h2-ekb",
+      "type": "msu",
+      "name": "Windows 11 25H2 enablement package (machines already on 24H2)",
+      "path": "packages/win11-25h2/enablement-package.msu",
+      "sha256": "92EDDA7EEAA19B60D15CCDF777556BF0662EE9FEA1DCC9AEC281FCF12068044C",
+      "builds": { "min": 26100, "max": 26100 },
+      "minFreeGB": null,
+      "setupArgs": "",
+      "status": "pending-approval",
+      "todo": "Supply the approved .msu (confirm its KB number from Microsoft) and its SHA-256. Confirm the minimum free space for this method; it may be lower than the ISO path."
+    }
+  ]
+}

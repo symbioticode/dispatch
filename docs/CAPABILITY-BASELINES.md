@@ -32,8 +32,18 @@ off-domain DNS gaps. Its default is DryRun.
 | WORKGROUP/off-domain (`dispatch-01`) | `ds.nrc.ca` managed endpoint | `fixtures/legacy/capability-baseline-1.expected.json` for `NRC023496` and `NRC023437` | Captured 2026-09-04 |
 | `ds.nrc.ca` operator (`NRC023499`) | Same local `ds.nrc.ca` workstation | `fixtures/legacy/NRC023499-operator-capability-20260908T005654Z.expected.json` | Captured locally 2026-09-08; process identity was local `NRC023499\opencode` |
 | `ds.nrc.ca` operator (`NRC023499`) | Remote `ds.nrc.ca` endpoint (`NRC023437`) | `fixtures/legacy/NRC023499-to-NRC023437-capability.expected.json` | Captured through PsExec 2026-09-08; runtime credential transport not retained |
+| `ds.nrc.ca` operator (`NRC063774`) | Remote `ds.nrc.ca` endpoint (`NRC-023015`) | `fixtures/legacy/NRC063774-h25-console-deployment.expected.json` | Captured 2026-12-08; FullLanguage, IEX, loopback HttpListener on 18092, PsExec under SYSTEM, Check/Status/dry-run read-only. Position later declared WORKGROUP after a network change; reobservation required |
 | Any observed operator position | `res.nrc.gc.ca` target | None | Pending access |
 | Any observed operator position | `corp.nrc.gc.ca` target | None | Pending access |
+
+The H25-001 capture above belongs to the ordered pair observed at capture time
+(`ds.nrc.ca` operator / `ds.nrc.ca` target). After the session the user declared
+that the operator had moved to a `WORKGROUP`/off-domain network; at the control
+performed immediately afterwards the host still reported `PartOfDomain=True`,
+while `NRC-023015` no longer resolved and TCP/445 was closed. Both statements are
+kept as recorded: the declared position and the observed position must be
+reconciled by a fresh probe before any further target action. No capability from
+the `NRC063774` capture is transferred to the new position.
 
 The historical names "baseline 0" and "baseline 1" remain in fixture names for
 traceability only. They no longer mean successive universal capability tiers.

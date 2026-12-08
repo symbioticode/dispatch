@@ -17,6 +17,7 @@ Version 1.0 | May 2026
 | OBS-001 | CB does not block IEX pipeline on CORP | [ ] pending | 2026-03-26 |
 | OBS-002 | HTTPListener via IEX (Legacy) | [ ] pending validation | TBD |
 | OBS-003 | winget executable accessible from standard user PATH | [ ] pending | TBD |
+| OBS-004 | McAfee Agent listener occupies localhost port 8081 on NRC063774 | [ ] pending | 2026-12-08 |
 
 ---
 
@@ -101,6 +102,46 @@ unauthorized software installation by standard users TBD.
 
 **Reported to CyberDefence:** [ ] pending Phase 1 validation
 **Tracking:** OBS-003
+
+---
+
+## OBS-004 — McAfee Agent occupies the default console listener port on NRC063774
+
+**Date observed:** 2026-12-08
+**Network:** Legacy (`ds.nrc.ca`)
+**Validated on:** `NRC063774` (FST reference workstation / NRC-Software host)
+
+**Control:** Endpoint agent network binding / local service port ownership
+
+**Observed:**
+`Get-NetTCPConnection -LocalPort 8081` showed `Listen` on PID 7216, identified as
+`C:\Program Files\McAfee\Agent\macmnsvc.exe`. The DISPATCH-25H2 console defaults to
+`http://localhost:8081/`, so its default port was unavailable on this operator.
+`netsh http show urlacl` showed no reservation for 8080 or 8081. A high port
+(18092) was free and used instead. Named Carbon Black checks were not used as
+evidence: the observed agent is McAfee, which those checks would not detect.
+
+**Risk:**
+An endpoint security agent can silently occupy a port expected by an operational
+tool, causing a deployment console to fail at bind time with no policy alert. A
+tech switching nodes may see an unexplained startup failure and be tempted to
+disable the agent — which would weaken the endpoint.
+
+**Dispatch usage:**
+The console is a loopback-only `HttpListener` loaded by IEX. Port selection is
+exposed through `DISPATCH_H25_PORT`; no service, URLACL change or firewall change
+was made. The console must never be exposed externally without authentication.
+
+**Recommendation to CyberDefence:**
+Document the agent's local listener ports in the endpoint configuration baseline
+so deployment tooling can select a non-conflicting port by policy instead of by
+trial. Do not weaken the agent to free a port.
+
+**Reference in code:** `scripts\zone25h2\h25-console.txt` (port selection),
+`_work\console-web\verify-delivery.ps1` (port ownership check).
+
+**Reported to CyberDefence:** [ ] pending
+**Tracking:** OBS-004
 
 ---
 

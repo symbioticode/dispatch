@@ -1,0 +1,265 @@
+# DISPATCH-25H2 target-side actions: status | cleanup | upgrade | finalize
+# Runs ON the target under SYSTEM (PsExec -s), loaded via Get-Content -Raw | Invoke-Expression.
+# ASCII only. CLM-tolerant: cmdlets and native tools only.
+#
+# Environment (set by h25-run-remote.txt):
+#   DISPATCH_H25_ACTION        status | cleanup | upgrade | finalize
+#   DISPATCH_H25_DRY_RUN       true (default) | false  (cleanup/upgrade/finalize only)
+#   DISPATCH_H25_MIN_FREE_GB   upgrade preflight threshold
+#   DISPATCH_H25_MEDIA_TYPE    iso | msu
+#   DISPATCH_H25_MEDIA_FILE    full target path of the staged media
+#   DISPATCH_H25_MEDIA_SHA256  expected SHA-256 of the staged media
+#   DISPATCH_H25_SETUP_ARGS    setup.exe arguments (iso only)
+#   DISPATCH_H25_CLEAN_USER_TEMP  true = also clear user temp files older than 7 days
+#
+# Output: JSON written to C:\support\fstinstall\h25-out and the marker line
+#   H25_RESULT_JSON=<path>
+
+$ErrorActionPreference = 'Continue'
+$action   = $env:DISPATCH_H25_ACTION
+$dryRun   = -not ($env:DISPATCH_H25_DRY_RUN -match '^(0|false|no)$')
+$outDir   = 'C:\support\fstinstall\h25-out'
+$taskName = 'FST-H25-Upgrade'
+$Global:H25Steps = @()
+
+if ($action -notin @('status', 'cleanup', 'upgrade', 'finalize')) { throw 'DISPATCH_H25_ACTION must be status, cleanup, upgrade or finalize.' }
+New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+function Get-FreeGB {
+    $d = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -OperationTimeoutSec 5 -ErrorAction Stop
+    return (([int]($d.FreeSpace / 1GB * 10)) / 10)
+}
+
+function Get-OsBuild {
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+    return @{ build = [int]$cv.CurrentBuild; revision = $cv.UBR; displayVersion = $cv.DisplayVersion }
+}
+
+function Test-RebootPending {
+    $r = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $r += 'CBS' }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $r += 'WindowsUpdate' }
+    $p = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+    if ($p -and $p.PendingFileRenameOperations) { $r += 'PendingFileRenameOperations' }
+    return $r
+}
+
+function Get-FolderGB {
+    param([string]$Path, $OlderThan)
+    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+    $files = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue)
+    if ($OlderThan) { $files = @($files | Where-Object { $_.LastWriteTime -lt $OlderThan }) }
+    $sum = ($files | Measure-Object -Property Length -Sum).Sum
+    if (-not $sum) { return 0 }
+    return (([int]($sum / 1GB * 10)) / 10)
+}
+
+function Add-Step {
+    param([string]$Name, [bool]$Ok, [string]$Detail)
+    $Global:H25Steps += @{ name = $Name; ok = $Ok; detail = $Detail }
+    Write-Output ('H25_STEP {0} ok={1} {2}' -f $Name, $Ok, $Detail)
+}
+
+function Write-H25Result {
+    param($Body)
+    $Body.schemaVersion = 1
+    $Body.action = $action
+    $Body.dryRun = $dryRun
+    $Body.host = $env:COMPUTERNAME
+    $Body.timestamp = (Get-Date).ToUniversalTime().ToString('o')
+    $Body.steps = $Global:H25Steps
+    $path = Join-Path $outDir ('{0}-{1}.json' -f $action, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $Body | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $path -Encoding ASCII
+    Write-Output ('H25_RESULT_JSON={0}' -f $path)
+}
+
+function Get-SetupProcesses {
+    return @(Get-Process -Name setupprep, setuphost, setup -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName })
+}
+
+# ------------------------------------------------------------ STATUS (read-only)
+if ($action -eq 'status') {
+    $os = Get-OsBuild
+    $procs = Get-SetupProcesses
+    $btPath = 'C:\$WINDOWS.~BT'
+    $log = 'C:\$WINDOWS.~BT\Sources\Panther\setupact.log'
+    $logTime = $null
+    if (Test-Path -LiteralPath $log) { $logTime = (Get-Item -LiteralPath $log).LastWriteTime.ToUniversalTime().ToString('o') }
+    $reboot = @(Test-RebootPending)
+    $state = 'IDLE'
+    if ($os.build -ge 26200) { $state = 'UPGRADED' }
+    elseif ($procs.Count -gt 0) { $state = 'SETUP_RUNNING' }
+    elseif ($reboot.Count -gt 0) { $state = 'REBOOT_PENDING' }
+    Write-H25Result @{
+        state = $state; build = $os.build; revision = $os.revision; displayVersion = $os.displayVersion
+        freeGB = (Get-FreeGB); setupProcesses = $procs; btFolderPresent = (Test-Path -LiteralPath $btPath)
+        setupLogLastWriteUtc = $logTime; rebootPending = $reboot
+        upgradeTaskPresent = [bool](Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
+    }
+    return
+}
+
+# ------------------------------------------------------------ CLEANUP
+if ($action -eq 'cleanup') {
+    $before = Get-FreeGB
+    $cut = (Get-Date) - (New-TimeSpan -Days 7)
+    $cleanUserTemp = ($env:DISPATCH_H25_CLEAN_USER_TEMP -match '^(1|true|yes)$')
+
+    # 1 Delivery Optimization cache
+    if ($dryRun) { Add-Step 'delivery-optimization-cache' $true 'would clear' }
+    else {
+        try { Delete-DeliveryOptimizationCache -Force -ErrorAction Stop; Add-Step 'delivery-optimization-cache' $true 'cleared' }
+        catch { Add-Step 'delivery-optimization-cache' $false $_.Exception.Message }
+    }
+
+    # 2 Windows Update download cache
+    $wuPath = 'C:\Windows\SoftwareDistribution\Download'
+    if ($dryRun) { Add-Step 'wu-download-cache' $true ('would clear ~{0} GB' -f (Get-FolderGB $wuPath $null)) }
+    else {
+        $wu = Get-Service -Name wuauserv -ErrorAction SilentlyContinue
+        $bits = Get-Service -Name bits -ErrorAction SilentlyContinue
+        $wuWas = ($wu -and $wu.Status -eq 'Running'); $bitsWas = ($bits -and $bits.Status -eq 'Running')
+        try {
+            if ($wuWas) { Stop-Service -Name wuauserv -Force -ErrorAction Stop }
+            if ($bitsWas) { Stop-Service -Name bits -Force -ErrorAction Stop }
+            Remove-Item -Path ($wuPath + '\*') -Recurse -Force -ErrorAction SilentlyContinue
+            Add-Step 'wu-download-cache' $true 'cleared'
+        } catch { Add-Step 'wu-download-cache' $false $_.Exception.Message }
+        if ($bitsWas) { Start-Service -Name bits -ErrorAction SilentlyContinue }
+        if ($wuWas) { Start-Service -Name wuauserv -ErrorAction SilentlyContinue }
+    }
+
+    # 3 C:\Windows\Temp older than 7 days (FST_* logs and reports are kept)
+    $winTemp = 'C:\Windows\Temp'
+    if ($dryRun) { Add-Step 'windows-temp' $true ('would clear ~{0} GB' -f (Get-FolderGB $winTemp $cut)) }
+    else {
+        Get-ChildItem -LiteralPath $winTemp -Force -ErrorAction SilentlyContinue |
+            Where-Object { ($_.LastWriteTime -lt $cut) -and ($_.Name -notlike 'FST_*') } |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Add-Step 'windows-temp' $true 'files older than 7 days removed'
+    }
+
+    # 4 user temp (opt-in, never touches anything but AppData\Local\Temp)
+    if ($cleanUserTemp) {
+        foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -Force -ErrorAction SilentlyContinue)) {
+            $t = Join-Path $u.FullName 'AppData\Local\Temp'
+            if (-not (Test-Path -LiteralPath $t)) { continue }
+            if ($dryRun) { Add-Step ('user-temp-' + $u.Name) $true ('would clear ~{0} GB' -f (Get-FolderGB $t $cut)) }
+            else {
+                Get-ChildItem -LiteralPath $t -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                Add-Step ('user-temp-' + $u.Name) $true 'files older than 7 days removed'
+            }
+        }
+    } else { Add-Step 'user-temp' $true 'skipped (not requested)' }
+
+    # 5 component store cleanup (no /ResetBase)
+    if ($dryRun) { Add-Step 'component-cleanup' $true 'would run DISM /StartComponentCleanup' }
+    else {
+        & dism.exe /Online /Cleanup-Image /StartComponentCleanup /Quiet | Out-Null
+        Add-Step 'component-cleanup' ($LASTEXITCODE -eq 0) ('DISM exit ' + $LASTEXITCODE)
+    }
+
+    # 6 report only: previous Windows installation
+    Add-Step 'windows-old' $true ('present=' + (Test-Path -LiteralPath 'C:\Windows.old') + ' (report only, never deleted here)')
+
+    $after = Get-FreeGB
+    Write-H25Result @{ freeGBBefore = $before; freeGBAfter = $after; freedGB = (([int](($after - $before) * 10)) / 10) }
+    return
+}
+
+# ------------------------------------------------------------ UPGRADE
+if ($action -eq 'upgrade') {
+    $mediaType = $env:DISPATCH_H25_MEDIA_TYPE
+    $mediaFile = $env:DISPATCH_H25_MEDIA_FILE
+    $mediaHash = $env:DISPATCH_H25_MEDIA_SHA256
+    $setupArgs = $env:DISPATCH_H25_SETUP_ARGS
+    $minFree = 40
+    if ($env:DISPATCH_H25_MIN_FREE_GB -match '^\d{1,4}$') { $minFree = [int]$env:DISPATCH_H25_MIN_FREE_GB }
+    $os = Get-OsBuild
+    $free = Get-FreeGB
+    $blocked = @()
+
+    if ($os.build -ge 26200) { $blocked += 'already on 25H2 or later' }
+    if ($os.build -lt 22000) { $blocked += 'Windows 10: not eligible' }
+    if ($free -lt $minFree) { $blocked += ('free space {0} GB < {1} GB' -f $free, $minFree) }
+    if (@(Test-RebootPending).Count -gt 0) { $blocked += 'reboot pending' }
+    if (@(Get-SetupProcesses).Count -gt 0) { $blocked += 'setup already running' }
+    if ($mediaType -notin @('iso', 'msu')) { $blocked += 'media type missing' }
+    if (-not $mediaHash -or $mediaHash -notmatch '^[A-Fa-f0-9]{64}$') { $blocked += 'media SHA-256 not configured' }
+    if (-not $mediaFile -or -not (Test-Path -LiteralPath $mediaFile -PathType Leaf)) { $blocked += 'staged media not found' }
+
+    if ($blocked.Count -eq 0) {
+        $h = (Get-FileHash -LiteralPath $mediaFile -Algorithm SHA256).Hash
+        if ($h -ne $mediaHash) { $blocked += 'staged media SHA-256 mismatch' }
+        else { Add-Step 'media-hash' $true 'SHA-256 verified on target' }
+    }
+    if ($blocked.Count -gt 0) {
+        Write-H25Result @{ state = 'BLOCKED'; blocked = $blocked; build = $os.build; freeGB = $free }
+        return
+    }
+    if ($dryRun) {
+        Add-Step 'launch' $true ('DRYRUN would launch method=' + $mediaType)
+        Write-H25Result @{ state = 'DRYRUN_OK'; method = $mediaType; build = $os.build; freeGB = $free }
+        return
+    }
+
+    if ($mediaType -eq 'msu') {
+        # Enablement package: synchronous, reboot is left to the user/operator.
+        & dism.exe /Online /Add-Package ('/PackagePath:' + $mediaFile) /NoRestart /Quiet | Out-Null
+        $code = $LASTEXITCODE
+        Add-Step 'dism-add-package' (($code -eq 0) -or ($code -eq 3010)) ('exit ' + $code)
+        $st = 'FAILED'
+        if ($code -eq 0) { $st = 'INSTALLED' } elseif ($code -eq 3010) { $st = 'INSTALLED_REBOOT_REQUIRED' }
+        Write-H25Result @{ state = $st; method = 'msu'; dismExitCode = $code; build = $os.build }
+        return
+    }
+
+    # ISO: mount, then run setup from a one-shot SYSTEM scheduled task so that it
+    # survives the end of the PsExec session. No automatic reboot (/noreboot).
+    try {
+        Mount-DiskImage -ImagePath $mediaFile -ErrorAction Stop | Out-Null
+        $letter = (Get-DiskImage -ImagePath $mediaFile | Get-Volume).DriveLetter
+        $setup = ('{0}:\setup.exe' -f $letter)
+        if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw ('setup.exe not found at ' + $setup) }
+        Add-Step 'mount' $true ('mounted as ' + $letter + ':')
+        $when = (Get-Date).AddMinutes(-2).ToString('HH:mm')
+        $tr = $setup + ' ' + $setupArgs
+        & schtasks.exe /Create /TN $taskName /TR $tr /SC ONCE /ST $when /RU SYSTEM /RL HIGHEST /F | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw ('schtasks /Create exit ' + $LASTEXITCODE) }
+        & schtasks.exe /Run /TN $taskName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw ('schtasks /Run exit ' + $LASTEXITCODE) }
+        Add-Step 'launch' $true 'setup started via one-shot SYSTEM task'
+        Write-H25Result @{ state = 'LAUNCHED'; method = 'iso'; build = $os.build; freeGB = $free; mountedAs = ($letter + ':') }
+    } catch {
+        Add-Step 'launch' $false $_.Exception.Message
+        Write-H25Result @{ state = 'FAILED'; method = 'iso'; error = $_.Exception.Message; build = $os.build }
+    }
+    return
+}
+
+# ------------------------------------------------------------ FINALIZE (after upgrade)
+if ($action -eq 'finalize') {
+    $os = Get-OsBuild
+    $procs = Get-SetupProcesses
+    if ($procs.Count -gt 0) {
+        Write-H25Result @{ state = 'BLOCKED'; blocked = @('setup still running'); build = $os.build }
+        return
+    }
+    if ($dryRun) {
+        Add-Step 'finalize' $true 'DRYRUN would remove task, dismount ISO and delete staged media'
+        Write-H25Result @{ state = 'DRYRUN_OK'; build = $os.build }
+        return
+    }
+    & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
+    Add-Step 'task' $true 'one-shot task removed if present'
+    foreach ($iso in @(Get-ChildItem 'C:\support\fstinstall\media' -Filter '*.iso' -File -ErrorAction SilentlyContinue)) {
+        Dismount-DiskImage -ImagePath $iso.FullName -ErrorAction SilentlyContinue | Out-Null
+        if ($os.build -ge 26200) { Remove-Item -LiteralPath $iso.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($m in @(Get-ChildItem 'C:\support\fstinstall\media' -Filter '*.msu' -File -ErrorAction SilentlyContinue)) {
+        if ($os.build -ge 26200) { Remove-Item -LiteralPath $m.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    Add-Step 'media' $true ('ISO dismounted; staged media deleted only if build >= 26200 (build ' + $os.build + ')')
+    Write-H25Result @{ state = 'FINALIZED'; build = $os.build; freeGB = (Get-FreeGB) }
+    return
+}
