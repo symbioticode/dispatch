@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Declarative list of post-reimaging preparation components that fst-verify.txt checks for presence/version. Add a new entry here to extend verification -- fst-verify.txt logic does not change.",
+  "preparationChecks": [
+    {
+      "id": "winget",
+      "name": "winget (Windows Package Manager)",
+      "detection": {
+        "type": "winget-functional"
+      }
+    },
+    {
+      "id": "dell-command-update",
+      "name": "Dell Command | Update",
+      "detection": {
+        "type": "registry",
+        "displayNamePattern": "^Dell Command.*Update",
+        "versionMatch": "presence"
+      },
+      "todo": "Confirmed vendor-specific check pending. Not yet observed on any managed target; do not report success/failure without an observed DisplayName."
+    },
+    {
+      "id": "hp-image-assistant",
+      "name": "HP Image Assistant",
+      "detection": {
+        "type": "registry",
+        "displayNamePattern": "^HP Image Assistant",
+        "versionMatch": "presence"
+      },
+      "todo": "Confirmed vendor-specific check pending. Not yet observed on any managed target; do not report success/failure without an observed DisplayName."
+    },
+    {
+      "id": "ms-vc-redist",
+      "name": "Microsoft Visual C++ Redistributable",
+      "detection": {
+        "type": "registry",
+        "displayNamePattern": "Microsoft Visual C\\+\\+.*Redistributable",
+        "versionMatch": "presence"
+      }
+    }
+  ]
+}
