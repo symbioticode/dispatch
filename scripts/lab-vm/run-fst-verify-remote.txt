@@ -1,0 +1,77 @@
+# DISPATCH remote preparation-state verification runner
+# Operator-side .txt loaded through Get-Content -Raw | Invoke-Expression.
+# Stages fst-verify.txt + prep-catalog.json to the target and executes the
+# READ-ONLY verification there via PsExec -s (SYSTEM), mirroring
+# run-deploy-remote.txt / verify-cisco-remote.txt / run-winget-method-remote.txt
+# already used elsewhere in Dispatch. This runner performs no mutation on the
+# target beyond staging the two read-only files themselves.
+#
+# Required environment variables:
+# DISPATCH_TARGET               Canonical target hostname (e.g. NRC052228).
+# DISPATCH_PSEXEC_PATH          Approved local PsExec64.exe path.
+# Optional:
+# DISPATCH_TARGET_CONNECTION    Runtime-only connection address (IP), never
+#                                written to any versioned file or report.
+# DISPATCH_PREP_VERIFY_RESULT_DIR  Local directory receiving the JSON result.
+#                                    Defaults to .\_work\fst-verify-remote\<target>.
+
+$ErrorActionPreference = 'Stop'
+
+$target = $env:DISPATCH_TARGET
+$connectionTarget = if ($env:DISPATCH_TARGET_CONNECTION) { $env:DISPATCH_TARGET_CONNECTION } else { $target }
+$psexecPath = $env:DISPATCH_PSEXEC_PATH
+$root = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
+$resultRoot = if ($env:DISPATCH_PREP_VERIFY_RESULT_DIR) { $env:DISPATCH_PREP_VERIFY_RESULT_DIR } else { Join-Path (Join-Path (Join-Path $root '_work') 'fst-verify-remote') $target }
+
+if ($target -notmatch '^[A-Za-z][A-Za-z0-9-]{1,62}$') { throw 'DISPATCH_TARGET must be a canonical hostname, never an IP address.' }
+if ($connectionTarget -notmatch '^([A-Za-z][A-Za-z0-9-]{1,62}|(?:\d{1,3}\.){3}\d{1,3})$') { throw 'Invalid DISPATCH_TARGET_CONNECTION.' }
+if (-not $psexecPath -or -not (Test-Path -LiteralPath $psexecPath -PathType Leaf)) { throw 'DISPATCH_PSEXEC_PATH must reference an approved PsExec executable.' }
+
+$localVerifyPath = Join-Path $root 'fst-verify.txt'
+$localPrepCatalogPath = Join-Path $root 'prep-catalog.json'
+if (-not (Test-Path -LiteralPath $localVerifyPath -PathType Leaf)) { throw ('fst-verify.txt not found: {0}' -f $localVerifyPath) }
+if (-not (Test-Path -LiteralPath $localPrepCatalogPath -PathType Leaf)) { throw ('prep-catalog.json not found: {0}' -f $localPrepCatalogPath) }
+
+$remoteDirectory = '\\{0}\C$\support\fstinstall' -f $connectionTarget
+$remoteOutputDirectory = Join-Path $remoteDirectory 'fst-verify-output'
+if (-not (Test-Path -LiteralPath $remoteDirectory -PathType Container)) {
+    New-Item -ItemType Directory -Path $remoteDirectory -Force | Out-Null
+}
+Copy-Item -LiteralPath $localVerifyPath -Destination (Join-Path $remoteDirectory 'fst-verify.txt') -Force
+Copy-Item -LiteralPath $localPrepCatalogPath -Destination (Join-Path $remoteDirectory 'prep-catalog.json') -Force
+
+$payload = '$env:DISPATCH_ROOT=''C:\support\fstinstall'';' +
+    '$env:DISPATCH_PREP_CATALOG=''C:\support\fstinstall\prep-catalog.json'';' +
+    '$result = Get-Content -LiteralPath ''C:\support\fstinstall\fst-verify.txt'' -Raw -Encoding ASCII | Invoke-Expression;' +
+    '$stamp = Get-Date -Format ''yyyyMMdd-HHmmss'';' +
+    '$outDir = ''C:\support\fstinstall\fst-verify-output'';' +
+    'New-Item -ItemType Directory -Path $outDir -Force | Out-Null;' +
+    '$result | Set-Content -LiteralPath (Join-Path $outDir (''fst-verify-'' + $stamp + ''.json'')) -Encoding UTF8'
+# Outer literal double quotes are required so the payload survives PsExec's
+# command-line reconstruction -- the fix already validated in
+# run-deploy-remote.txt after the earlier NRC023437 pilot incident.
+$quotedPayload = '"' + $payload + '"'
+
+$runStartedAt = Get-Date
+$savedErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$output = @(& $psexecPath ('\\{0}' -f $connectionTarget) -accepteula -nobanner -s powershell.exe -NoProfile -NonInteractive -Command $quotedPayload 2>&1 | ForEach-Object { "$_" })
+$exitCode = $LASTEXITCODE
+$ErrorActionPreference = $savedErrorActionPreference
+$output = @($output | ForEach-Object { $_ -replace '(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)', $target })
+$output
+
+if ($exitCode -ne 0) { throw ('Remote fst-verify.txt failed on {0}; PsExec exit code {1}.' -f $target, $exitCode) }
+
+New-Item -ItemType Directory -Path $resultRoot -Force | Out-Null
+$signals = @(Get-ChildItem -LiteralPath $remoteOutputDirectory -Filter 'fst-verify-*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $runStartedAt } | Sort-Object LastWriteTime -Descending)
+if (-not $signals.Count) { throw ('No result JSON found on {0} after this run.' -f $target) }
+$signal = $signals[0]
+$localResultPath = Join-Path $resultRoot $signal.Name
+Copy-Item -LiteralPath $signal.FullName -Destination $localResultPath -Force
+$parsed = Get-Content -LiteralPath $localResultPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($parsed.host -ne $target) { throw ('Result host mismatch: expected {0}, got {1}.' -f $target, $parsed.host) }
+
+Write-Output ('FST_VERIFY_REMOTE_TARGET={0}' -f $target)
+Write-Output ('FST_VERIFY_REMOTE_RESULT={0}' -f $localResultPath)
+Write-Output ('FST_VERIFY_REMOTE_WINGET_FUNCTIONAL={0}' -f $parsed.winget.functional)

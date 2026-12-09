@@ -1,0 +1,171 @@
+# DISPATCH-25H2 per-host remote runner (operator side)
+# Loaded via Get-Content -Raw | Invoke-Expression by h25-console.txt, one process per host+action.
+# Always writes result.json in DISPATCH_H25_RESULT_DIR, even on failure (errorKind tells why).
+#
+# Required: DISPATCH_TARGET, DISPATCH_H25_ACTION (triage|status|cleanup|upgrade|finalize),
+#           DISPATCH_H25_RESULT_DIR, DISPATCH_PSEXEC_PATH (not needed when simulating)
+# Optional: DISPATCH_H25_CANDIDATES (comma list of hostnames to try), DISPATCH_H25_DRY_RUN,
+#           DISPATCH_H25_MEDIA_ID, DISPATCH_H25_SKIP_SFC, DISPATCH_H25_CLEAN_USER_TEMP,
+#           DISPATCH_H25_SIMULATE (true = no network, synthetic results for UI testing)
+
+$ErrorActionPreference = 'Stop'
+$target    = $env:DISPATCH_TARGET
+$action    = $env:DISPATCH_H25_ACTION
+$resultDir = $env:DISPATCH_H25_RESULT_DIR
+$root      = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
+$simulate  = ($env:DISPATCH_H25_SIMULATE -match '^(1|true|yes)$')
+$dryRun    = -not ($env:DISPATCH_H25_DRY_RUN -match '^(0|false|no)$')
+$zoneDir   = Join-Path (Join-Path $root 'scripts') 'zone25h2'
+$resultPath = Join-Path $resultDir 'result.json'
+
+function Write-H25Result {
+    param([bool]$Ok, [string]$Kind, [string]$Message, $TargetResult, [string]$Resolved)
+    $o = [ordered]@{
+        schemaVersion = 1; host = $target; resolvedName = $Resolved; action = $action; dryRun = $dryRun
+        ok = $Ok; errorKind = $Kind; message = $Message; simulated = $simulate
+        finishedAt = (Get-Date).ToUniversalTime().ToString('o'); target = $TargetResult
+    }
+    $o | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $resultPath -Encoding ASCII
+    Write-Output ('H25_RUNNER_RESULT ok={0} kind={1} {2}' -f $Ok, $Kind, $Message)
+}
+
+# --------------------------------------------------------------- simulation
+function New-SimulatedResult {
+    $sum = 0
+    foreach ($ch in ($target.ToCharArray())) { $sum += [int]$ch }
+    $bucket = $sum % 10
+    if ($bucket -eq 0) { return @{ ok = $false; kind = 'unreachable'; msg = 'simulated: TCP 445 closed' } }
+    if ($bucket -eq 1) { return @{ ok = $false; kind = 'access_denied'; msg = 'simulated: admin share denied' } }
+    $free = 8 + ($sum % 50)
+    $win = if ($bucket -eq 2) { 26200 } elseif ($bucket -le 6) { 22631 } else { 26100 }
+    if ($action -eq 'triage') {
+        $checks = @(
+            @{ Name = 'OS version'; Status = $(if ($win -ge 26200) { 'PASS' } else { 'WARN' }); Detail = ('build ' + $win) },
+            @{ Name = 'Disk space C:'; Status = $(if ($free -ge 40) { 'PASS' } else { 'FAIL' }); Detail = ('{0}.0 GB free of 474.9 GB (minimum 40 GB)' -f $free) },
+            @{ Name = 'Pending reboot'; Status = $(if ($bucket -eq 7) { 'WARN' } else { 'PASS' }); Detail = 'sim' },
+            @{ Name = 'DISM health'; Status = 'PASS'; Detail = 'sim' }
+        )
+        $v = 'READY'
+        if ($win -ge 26200) { $v = 'ALREADY_25H2' }
+        elseif ($free -lt 40) { $v = 'NOT_READY' }
+        elseif ($bucket -eq 7) { $v = 'ACTION_REQUIRED' }
+        return @{ ok = $true; target = @{ verdict = $v; host = $target; os = @{ Build = $win; Revision = 1; DisplayVersion = 'sim' }; checks = $checks } }
+    }
+    if ($action -eq 'cleanup') { return @{ ok = $true; target = @{ freeGBBefore = $free; freeGBAfter = ($free + 12); freedGB = 12 } } }
+    if ($action -eq 'status') { return @{ ok = $true; target = @{ state = 'SETUP_RUNNING'; build = $win; freeGB = $free } } }
+    if ($action -eq 'finalize') { return @{ ok = $true; target = @{ state = 'FINALIZED'; build = $win } } }
+    if ($dryRun) { return @{ ok = $true; target = @{ state = 'DRYRUN_OK'; method = 'iso'; build = $win } } }
+    return @{ ok = $true; target = @{ state = 'LAUNCHED'; method = 'iso'; build = $win } }
+}
+
+try {
+    if ($target -notmatch '^[A-Za-z][A-Za-z0-9-]{1,62}$') { throw 'DISPATCH_TARGET must be a hostname.' }
+    if ($action -notin @('triage', 'status', 'cleanup', 'upgrade', 'finalize')) { throw 'Invalid DISPATCH_H25_ACTION.' }
+    if (-not $resultDir) { throw 'DISPATCH_H25_RESULT_DIR is required.' }
+    New-Item -ItemType Directory -Path $resultDir -Force | Out-Null
+
+    if ($simulate) {
+        Start-Sleep -Milliseconds (300 + (($target.Length * 137) % 700))
+        $s = New-SimulatedResult
+        Write-H25Result -Ok $s.ok -Kind $s.kind -Message $s.msg -TargetResult $s.target -Resolved $target
+        return
+    }
+
+    $psexec = $env:DISPATCH_PSEXEC_PATH
+    if (-not $psexec -or -not (Test-Path -LiteralPath $psexec -PathType Leaf)) { throw 'DISPATCH_PSEXEC_PATH must reference an approved PsExec executable.' }
+
+    # 1 name resolution: first candidate that resolves wins (sheet names may carry a hyphen)
+    $conn = $null
+    foreach ($c in @($env:DISPATCH_H25_CANDIDATES -split ',' | Where-Object { $_ })) {
+        try { Resolve-DnsName -Name $c -ErrorAction Stop | Out-Null; $conn = $c; break } catch { }
+    }
+    if (-not $conn) { Write-H25Result -Ok $false -Kind 'dns_unresolved' -Message 'No candidate hostname resolves from this operator' -TargetResult $null -Resolved ''; return }
+
+    # 2 reachability: TCP/445 then admin share (distinguishes offline from access denied)
+    if (-not (Test-NetConnection -ComputerName $conn -Port 445 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+        Write-H25Result -Ok $false -Kind 'unreachable' -Message 'TCP 445 not reachable (offline or blocked from this operator)' -TargetResult $null -Resolved $conn; return
+    }
+    $adminShare = '\\' + $conn + '\C$'
+    if (-not (Test-Path -LiteralPath $adminShare -PathType Container)) {
+        Write-H25Result -Ok $false -Kind 'access_denied' -Message 'Admin share C$ not accessible with the current credentials' -TargetResult $null -Resolved $conn; return
+    }
+
+    # 3 staging
+    $stage = $adminShare + '\support\fstinstall'
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    $envPart = ''
+    if ($action -eq 'triage') {
+        $triageLocal = Join-Path $root 'FST_Triage_Win11_25H2_Readiness_Check.txt'
+        if (-not (Test-Path -LiteralPath $triageLocal -PathType Leaf)) { throw ('Triage script not found: ' + $triageLocal) }
+        Copy-Item -LiteralPath $triageLocal -Destination (Join-Path $stage 'FST_Triage_Win11_25H2_Readiness_Check.txt') -Force
+        $skip = if ($env:DISPATCH_H25_SKIP_SFC -match '^(0|false|no)$') { 'false' } else { 'true' }
+        $envPart = '$env:DISPATCH_TRIAGE_SKIP_SFC=''' + $skip + ''';'
+        $payload = $envPart + 'Get-Content -LiteralPath ''C:\support\fstinstall\FST_Triage_Win11_25H2_Readiness_Check.txt'' -Raw -Encoding ASCII|Invoke-Expression'
+    } else {
+        Copy-Item -LiteralPath (Join-Path $zoneDir 'h25-target.txt') -Destination (Join-Path $stage 'h25-target.txt') -Force
+        $dryText = if ($dryRun) { 'true' } else { 'false' }
+        $envPart = '$env:DISPATCH_H25_ACTION=''' + $action + ''';$env:DISPATCH_H25_DRY_RUN=''' + $dryText + ''';'
+        if ($env:DISPATCH_H25_CLEAN_USER_TEMP -match '^(1|true|yes)$') { $envPart += '$env:DISPATCH_H25_CLEAN_USER_TEMP=''true'';' }
+        if ($action -eq 'upgrade') {
+            $config = Get-Content -LiteralPath (Join-Path $zoneDir 'h25-config.json') -Raw | ConvertFrom-Json
+            $media = @($config.media | Where-Object { $_.id -eq $env:DISPATCH_H25_MEDIA_ID } | Select-Object -First 1)[0]
+            if (-not $media) { throw 'Unknown DISPATCH_H25_MEDIA_ID.' }
+            $localMedia = Join-Path $root $media.path
+            if (-not (Test-Path -LiteralPath $localMedia -PathType Leaf)) { throw ('Media not found on operator: ' + $media.path) }
+            $leaf = Split-Path -Leaf $localMedia
+            $mediaDirRemote = Join-Path $stage 'media'
+            New-Item -ItemType Directory -Path $mediaDirRemote -Force | Out-Null
+            $remoteMedia = Join-Path $mediaDirRemote $leaf
+            $needCopy = $true
+            if (Test-Path -LiteralPath $remoteMedia -PathType Leaf) {
+                if ((Get-Item -LiteralPath $remoteMedia).Length -eq (Get-Item -LiteralPath $localMedia).Length) { $needCopy = $false }
+            }
+            if ($needCopy -and -not $dryRun) { Copy-Item -LiteralPath $localMedia -Destination $remoteMedia -Force }
+            if ($needCopy -and $dryRun) { Write-Output 'H25_NOTE dry run: media not staged, target will report staged media not found' }
+            $minFree = if ($media.minFreeGB) { [int]$media.minFreeGB } else { [int]$config.minFreeGB }
+            $envPart += '$env:DISPATCH_H25_MEDIA_TYPE=''' + $media.type + ''';' +
+                '$env:DISPATCH_H25_MEDIA_FILE=''C:\support\fstinstall\media\' + $leaf + ''';' +
+                '$env:DISPATCH_H25_MEDIA_SHA256=''' + $media.sha256 + ''';' +
+                '$env:DISPATCH_H25_MIN_FREE_GB=''' + $minFree + ''';' +
+                '$env:DISPATCH_H25_SETUP_ARGS=''' + $media.setupArgs + ''';'
+        }
+        $payload = $envPart + 'Get-Content -LiteralPath ''C:\support\fstinstall\h25-target.txt'' -Raw -Encoding ASCII|Invoke-Expression'
+    }
+
+    # 4 execution (outer literal double quotes: validated PsExec quoting fix)
+    $startedAt = (Get-Date).ToUniversalTime().AddSeconds(-5)
+    $quoted = '"' + $payload + '"'
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $output = @(& $psexec ('\\' + $conn) -accepteula -nobanner -n 30 -s powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $quoted 2>&1 | ForEach-Object { '' + $_ })
+    $exit = $LASTEXITCODE
+    $ErrorActionPreference = $saved
+    $output = @($output | ForEach-Object { $_ -replace '(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)', $conn })
+    $output
+
+    # 5 retrieve the JSON the target wrote.
+    # Fallback for triage: colored Write-Host output can swallow the stdout marker,
+    # so read the newest FST_TRIAGE_*.json written during this run via the admin share.
+    $markerName = if ($action -eq 'triage') { 'FST_TRIAGE_JSON=' } else { 'H25_RESULT_JSON=' }
+    $line = @($output | Where-Object { $_.StartsWith($markerName) } | Select-Object -Last 1)
+    $uncPath = ''
+    if ($line.Count) {
+        $remotePath = $line[0].Substring($markerName.Length).Trim()
+        $uncPath = '\\' + $conn + '\C$\' + $remotePath.Substring(3)
+    } elseif ($action -eq 'triage') {
+        $tempDir = '\\' + $conn + '\C$\Windows\TEMP'
+        $fresh = @(Get-ChildItem -LiteralPath $tempDir -Filter 'FST_TRIAGE_*.json' -ErrorAction SilentlyContinue |
+                   Where-Object { $_.LastWriteTime.ToUniversalTime() -ge $startedAt } |
+                   Sort-Object LastWriteTime -Descending)
+        if ($fresh.Count -gt 0) { $uncPath = $fresh[0].FullName }
+    }
+    if (-not $uncPath) {
+        Write-H25Result -Ok $false -Kind 'psexec_failed' -Message ('No result marker or fresh triage JSON; PsExec exit ' + $exit) -TargetResult $null -Resolved $conn; return
+    }
+    $localCopy = Join-Path $resultDir 'target.json'
+    Copy-Item -LiteralPath $uncPath -Destination $localCopy -Force
+    $parsed = Get-Content -LiteralPath $localCopy -Raw -Encoding UTF8 | ConvertFrom-Json
+    Write-H25Result -Ok $true -Kind '' -Message ('PsExec exit ' + $exit) -TargetResult $parsed -Resolved $conn
+} catch {
+    Write-H25Result -Ok $false -Kind 'runner_error' -Message $_.Exception.Message -TargetResult $null -Resolved ''
+}

@@ -1,0 +1,433 @@
+<#
+.SYNOPSIS
+    FST Team - Windows 11 25H2 Readiness Triage v2.0 (CLM + Carbon Black safe)
+.DESCRIPTION
+    READ-ONLY triage by default. Same conventions as fstupdate.txt v2.4:
+    - .txt loaded via Get-Content -Raw | Invoke-Expression (no .ps1, CB-safe)
+    - No static .NET calls in the main thread (CLM-safe, pipeline/cmdlets only)
+    - Works under SYSTEM (PsExec -s) as well as under an admin account
+    - Log + HTML report + JSON summary written to C:\Windows\TEMP
+    - Bounded CIM calls (no indefinite hang on a broken WMI/DCOM service)
+    - Verification only: nothing is installed, repaired or reconfigured.
+      The only optional mutation (MECM policy refresh) is opt-in.
+
+    Checks: OS version (registry), disk space, TPM, Secure Boot, pending
+    reboot (3 indicators), MECM client, DISM CheckHealth, SFC verifyonly.
+
+.NOTES
+    Author  : FST Team
+    Version : 2.0
+    Requires: Administrator or SYSTEM
+
+    Optional settings (environment variables, all optional):
+      DISPATCH_TRIAGE_MIN_FREE_GB      Minimum free space on C: (default 40)
+      DISPATCH_TRIAGE_SKIP_SFC         true = skip sfc /verifyonly (slow)
+      DISPATCH_TRIAGE_TRIGGER_MECM     true = trigger MECM Machine Policy
+                                       Retrieval (only mutation, off by default)
+
+    Local execution (elevated PowerShell):
+      Get-Content '.\FST_Triage_Win11_25H2_Readiness_Check.txt' -Raw | Invoke-Expression
+
+    Remote execution (same pattern as README.txt, step 4):
+      mkdir \\NRC0xxxxxC\C$\support\fstinstall
+      copy /Y FST_Triage_Win11_25H2_Readiness_Check.txt \\NRC0xxxxxC\C$\support\fstinstall\
+      PsExec64.exe \\NRC0xxxxxC -s -h -accepteula powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Content 'C:\support\fstinstall\FST_Triage_Win11_25H2_Readiness_Check.txt' -Raw | Invoke-Expression"
+      copy /Y \\NRC0xxxxxC\C$\Windows\TEMP\FST_Triage_*.html %USERPROFILE%\Desktop\
+
+    Result markers (stdout, for runners):
+      FST_TRIAGE_VERDICT=<ALREADY_25H2|READY|ACTION_REQUIRED|NOT_READY>
+      FST_TRIAGE_REPORT=<path>   FST_TRIAGE_JSON=<path>   FST_TRIAGE_LOG=<path>
+    The script exits 0 for any verdict. A non-zero exit means the script itself
+    failed, not that the machine is not ready.
+#>
+
+# ============================================================
+# GLOBALS
+# ============================================================
+$Global:ScriptVersion = '2.0'
+$Global:Stamp         = Get-Date -Format 'yyyyMMdd_HHmmss'
+$Global:LogPath       = "C:\Windows\TEMP\FST_Triage_$($Global:Stamp).log"
+$Global:ReportPath    = "C:\Windows\TEMP\FST_Triage_$($Global:Stamp).html"
+$Global:JsonPath      = "C:\Windows\TEMP\FST_Triage_$($Global:Stamp).json"
+$Global:CLM           = ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage')
+$Global:Checks        = @()
+$Global:Already25H2   = $false
+$Global:OsInfo        = @{ Build = $null; Revision = $null; DisplayVersion = $null; Edition = $null }
+$Global:MinFreeGB     = 40
+$Global:SkipSfc       = ($env:DISPATCH_TRIAGE_SKIP_SFC -match '^(1|true|yes)$')
+$Global:TriggerMecm   = ($env:DISPATCH_TRIAGE_TRIGGER_MECM -match '^(1|true|yes)$')
+$Global:CimTimeout    = 5
+
+if ($env:DISPATCH_TRIAGE_MIN_FREE_GB -match '^\d{1,4}$') {
+    $Global:MinFreeGB = [int]$env:DISPATCH_TRIAGE_MIN_FREE_GB
+}
+
+# ============================================================
+# LOGGING
+# ============================================================
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $ts  = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $msg = "[$ts] [$Level] $Message"
+    switch ($Level) {
+        "INFO"    { Write-Host $msg -ForegroundColor Cyan }
+        "WARNING" { Write-Host $msg -ForegroundColor Yellow }
+        "ERROR"   { Write-Host $msg -ForegroundColor Red }
+        "SUCCESS" { Write-Host $msg -ForegroundColor Green }
+    }
+    Add-Content -Path $Global:LogPath -Value $msg -ErrorAction SilentlyContinue
+}
+
+# Records one check result (PASS / WARN / FAIL / INFO) and logs it.
+function Add-Check {
+    param([string]$Name, [string]$Status, [string]$Detail)
+    $Global:Checks += @{ Name = $Name; Status = $Status; Detail = $Detail }
+    $level = switch ($Status) {
+        "PASS"  { "SUCCESS" }
+        "WARN"  { "WARNING" }
+        "FAIL"  { "ERROR" }
+        default { "INFO" }
+    }
+    Write-Log ('{0,-16} {1,-4} {2}' -f $Name, $Status, $Detail) $level
+}
+
+function ConvertTo-HtmlText {
+    param([string]$Text)
+    $t = "$Text" -replace '&', '&amp;'
+    $t = $t -replace '<', '&lt;'
+    $t = $t -replace '>', '&gt;'
+    return $t
+}
+
+# ============================================================
+# CHECK 0 - PRIVILEGES (CLM-safe: whoami, no WindowsPrincipal)
+# High integrity = S-1-16-12288, System integrity = S-1-16-16384
+# ============================================================
+function Test-Privileges {
+    $who    = (& whoami.exe 2>$null) -join ''
+    $groups = (& whoami.exe /groups 2>$null) -join ' '
+    $elevated = ($groups -match 'S-1-16-12288') -or ($groups -match 'S-1-16-16384')
+    if ($elevated) {
+        Add-Check "Privileges" "PASS" "Running elevated as $who"
+    } else {
+        Add-Check "Privileges" "FAIL" "Not elevated ($who). Run as Administrator or via PsExec -s."
+    }
+}
+
+# ============================================================
+# CHECK 1 - OS VERSION (registry, no Get-ComputerInfo: faster, no WMI)
+# 25H2 = build 26200 (enablement package on top of 24H2 = build 26100)
+# ============================================================
+function Test-OsVersion {
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+    $build = [int]$cv.CurrentBuild
+    $ver   = $cv.DisplayVersion
+    if (-not $ver) { $ver = $cv.ReleaseId }
+    $Global:OsInfo = @{ Build = $build; Revision = $cv.UBR; DisplayVersion = $ver; Edition = $cv.EditionID }
+    $full = "$build.$($cv.UBR)"
+
+    if ($build -lt 22000) {
+        Add-Check "OS version" "FAIL" "Windows 10 detected (build $full). Windows 11 is required before 25H2."
+    } elseif (($build -ge 26200) -or ($ver -eq '25H2')) {
+        $Global:Already25H2 = $true
+        Add-Check "OS version" "PASS" "Already on 25H2 or later ($ver, build $full) - REMOVE FROM M24 LIST"
+    } elseif ($build -eq 26100) {
+        Add-Check "OS version" "WARN" "24H2 (build $full). 25H2 is a small enablement package on this branch; latest cumulative update must be installed."
+    } else {
+        Add-Check "OS version" "WARN" "Windows 11 $ver (build $full). Full feature update to 25H2 required."
+    }
+}
+
+# ============================================================
+# CHECK 2 - DISK SPACE
+# ============================================================
+function Test-DiskSpace {
+    $d = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -OperationTimeoutSec $Global:CimTimeout -ErrorAction Stop
+    $freeGB = $d.FreeSpace / 1GB
+    $sizeGB = $d.Size / 1GB
+    $detail = '{0:N1} GB free of {1:N1} GB (minimum {2} GB)' -f $freeGB, $sizeGB, $Global:MinFreeGB
+    if ($freeGB -ge $Global:MinFreeGB) {
+        Add-Check "Disk space C:" "PASS" $detail
+    } else {
+        Add-Check "Disk space C:" "FAIL" $detail
+    }
+}
+
+# ============================================================
+# CHECK 3 - TPM
+# ============================================================
+function Test-TpmStatus {
+    try {
+        $t = Get-Tpm -ErrorAction Stop
+        $spec = $null
+        try {
+            $w = Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftTpm' -ClassName Win32_Tpm -OperationTimeoutSec $Global:CimTimeout -ErrorAction Stop
+            $spec = ($w.SpecVersion -split ',')[0]
+        } catch { $spec = $null }
+        $detail = "Present=$($t.TpmPresent) Ready=$($t.TpmReady) Enabled=$($t.TpmEnabled) Activated=$($t.TpmActivated) Spec=$spec"
+        if ($t.TpmPresent -and $t.TpmReady) {
+            Add-Check "TPM" "PASS" $detail
+        } elseif ($t.TpmPresent) {
+            Add-Check "TPM" "WARN" "$detail (present but not ready)"
+        } else {
+            Add-Check "TPM" "FAIL" $detail
+        }
+    } catch {
+        Add-Check "TPM" "WARN" "Unable to query TPM: $($_.Exception.Message)"
+    }
+}
+
+# ============================================================
+# CHECK 4 - SECURE BOOT
+# ============================================================
+function Test-SecureBootStatus {
+    try {
+        $sb = Confirm-SecureBootUEFI -ErrorAction Stop
+        if ($sb) {
+            Add-Check "Secure Boot" "PASS" "Enabled"
+        } else {
+            Add-Check "Secure Boot" "WARN" "UEFI present but Secure Boot is disabled"
+        }
+    } catch {
+        Add-Check "Secure Boot" "WARN" "Check unavailable (Legacy BIOS or unsupported platform)"
+    }
+}
+
+# ============================================================
+# CHECK 5 - PENDING REBOOT (3 independent indicators)
+# ============================================================
+function Test-PendingReboot {
+    $reasons = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+        $reasons += 'CBS RebootPending'
+    }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
+        $reasons += 'WindowsUpdate RebootRequired'
+    }
+    $pfr = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+    if ($pfr -and $pfr.PendingFileRenameOperations) {
+        $reasons += 'PendingFileRenameOperations'
+    }
+    if ($reasons.Count -gt 0) {
+        Add-Check "Pending reboot" "WARN" ("Reboot pending: " + ($reasons -join ', '))
+    } else {
+        Add-Check "Pending reboot" "PASS" "No reboot pending"
+    }
+}
+
+# ============================================================
+# CHECK 6 - MECM CLIENT (service + client version, read-only)
+# ============================================================
+function Test-MecmClient {
+    $svc = Get-Service -Name CcmExec -ErrorAction SilentlyContinue
+    if (-not $svc) {
+        Add-Check "MECM client" "WARN" "CcmExec service not found (client not installed)"
+        return
+    }
+    $clientVersion = $null
+    try {
+        $c = Get-CimInstance -Namespace 'root\ccm' -ClassName SMS_Client -OperationTimeoutSec $Global:CimTimeout -ErrorAction Stop
+        $clientVersion = $c.ClientVersion
+    } catch { $clientVersion = $null }
+    $detail = "CcmExec=$($svc.Status) ClientVersion=$clientVersion"
+    if ($svc.Status -eq 'Running') {
+        Add-Check "MECM client" "PASS" $detail
+    } else {
+        Add-Check "MECM client" "WARN" $detail
+    }
+}
+
+# ============================================================
+# CHECK 7 - COMPONENT STORE HEALTH (DISM, read-only)
+# ============================================================
+function Test-ImageHealth {
+    Write-Log "Running DISM /CheckHealth..." "INFO"
+    $out  = @(& dism.exe /Online /Cleanup-Image /CheckHealth 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    $text = $out -join ' '
+    if (($code -eq 0) -and ($text -match 'No component store corruption detected')) {
+        Add-Check "DISM health" "PASS" "No component store corruption detected"
+    } elseif ($text -match 'repairable') {
+        Add-Check "DISM health" "WARN" "Component store is repairable (run DISM /RestoreHealth, e.g. via fstupdate.txt)"
+    } elseif ($code -ne 0) {
+        Add-Check "DISM health" "FAIL" "DISM exit code $code"
+    } else {
+        Add-Check "DISM health" "WARN" "DISM exit 0 but expected message not found"
+    }
+}
+
+# ============================================================
+# CHECK 8 - SYSTEM FILES (SFC verifyonly: exit code only, output is UTF-16)
+# ============================================================
+function Test-SystemFiles {
+    if ($Global:SkipSfc) {
+        Add-Check "SFC verify" "INFO" "Skipped (DISPATCH_TRIAGE_SKIP_SFC)"
+        return
+    }
+    Write-Log "Running sfc /verifyonly (can take several minutes)..." "INFO"
+    $null = & sfc.exe /verifyonly 2>&1
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        Add-Check "SFC verify" "PASS" "No integrity violations"
+    } else {
+        Add-Check "SFC verify" "WARN" "Exit code $code - violations found or scan could not complete (see CBS.log)"
+    }
+}
+
+# ============================================================
+# OPTIONAL - MECM POLICY REFRESH (only mutation, opt-in)
+# ============================================================
+function Invoke-MecmPolicyRefresh {
+    if (-not $Global:TriggerMecm) {
+        Write-Log "MECM policy refresh not requested (set DISPATCH_TRIAGE_TRIGGER_MECM=true to enable)" "INFO"
+        return
+    }
+    try {
+        Invoke-CimMethod -Namespace 'root\ccm' -ClassName SMS_Client -MethodName TriggerSchedule `
+            -Arguments @{ sScheduleID = '{00000000-0000-0000-0000-000000000021}' } -ErrorAction Stop | Out-Null
+        Add-Check "MECM refresh" "INFO" "Machine Policy Retrieval triggered (opt-in)"
+    } catch {
+        Add-Check "MECM refresh" "WARN" "Unable to trigger MECM policy refresh: $($_.Exception.Message)"
+    }
+}
+
+# ============================================================
+# VERDICT
+# ============================================================
+function Get-Verdict {
+    $fails = @($Global:Checks | Where-Object { $_.Status -eq 'FAIL' }).Count
+    $warns = @($Global:Checks | Where-Object { $_.Status -eq 'WARN' }).Count
+    if ($Global:Already25H2 -and ($fails -eq 0)) { return 'ALREADY_25H2' }
+    if ($fails -gt 0) { return 'NOT_READY' }
+    if ($warns -gt 0) { return 'ACTION_REQUIRED' }
+    return 'READY'
+}
+
+# ============================================================
+# REPORTS (HTML + JSON, CLM-safe: no here-string, no .NET calls)
+# ============================================================
+function Write-Reports {
+    param([string]$Verdict)
+
+    $compName   = $env:COMPUTERNAME
+    $reportDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $osText     = "build $($Global:OsInfo.Build).$($Global:OsInfo.Revision) $($Global:OsInfo.DisplayVersion)"
+
+    $statusColor = @{ "PASS" = "#2e8b57"; "WARN" = "#ff8c00"; "FAIL" = "#dc3545"; "INFO" = "#6c757d" }
+    $verdictColor = @{ "ALREADY_25H2" = "#2e8b57"; "READY" = "#2e8b57"; "ACTION_REQUIRED" = "#ff8c00"; "NOT_READY" = "#dc3545" }
+
+    $rows = @()
+    foreach ($c in $Global:Checks) {
+        $col = if ($statusColor.ContainsKey($c.Status)) { $statusColor[$c.Status] } else { "#333" }
+        $rows += "<tr><td>" + (ConvertTo-HtmlText $c.Name) + "</td><td style='color:" + $col + ";font-weight:bold'>" + $c.Status + "</td><td>" + (ConvertTo-HtmlText $c.Detail) + "</td></tr>"
+    }
+
+    $vcol = if ($verdictColor.ContainsKey($Verdict)) { $verdictColor[$Verdict] } else { "#333" }
+
+    $html = @(
+        '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">',
+        "<title>FST Triage 25H2 - $compName</title>",
+        '<style>',
+        'body{font-family:Arial,sans-serif;max-width:900px;margin:0 auto;padding:20px;color:#333}',
+        'h1{color:#0066cc;border-bottom:2px solid #0066cc;padding-bottom:8px}',
+        '.info{background:#f5f5f5;border:1px solid #ddd;padding:12px;border-radius:5px;margin-bottom:20px;font-size:14px}',
+        'table{width:100%;border-collapse:collapse;margin-top:10px}',
+        'th,td{text-align:left;padding:9px 12px;border:1px solid #ddd}',
+        'th{background:#e8eef5;color:#0066cc}',
+        'tr:nth-child(even){background:#f9f9f9}',
+        '</style></head><body>',
+        "<h1>FST Team - Windows 11 25H2 Readiness Triage v$($Global:ScriptVersion)</h1>",
+        "<div class='info'><b>Machine:</b> $compName &nbsp;|&nbsp; <b>OS:</b> $osText &nbsp;|&nbsp; <b>CLM:</b> $($Global:CLM) &nbsp;|&nbsp; <b>Date:</b> $reportDate</div>",
+        "<p style='font-size:18px'><b>Verdict:</b> <span style='color:$vcol;font-weight:bold'>$Verdict</span></p>",
+        '<table><tr><th>Check</th><th>Status</th><th>Detail</th></tr>',
+        ($rows -join "`r`n"),
+        '</table></body></html>'
+    ) -join "`r`n"
+
+    $summary = @{
+        schemaVersion    = 1
+        scriptVersion    = $Global:ScriptVersion
+        purpose          = 'win11_25h2_readiness_triage'
+        timestamp        = (Get-Date).ToUniversalTime().ToString('o')
+        host             = $env:COMPUTERNAME
+        clmActive        = $Global:CLM
+        verdict          = $Verdict
+        os               = $Global:OsInfo
+        minFreeGB        = $Global:MinFreeGB
+        checks           = $Global:Checks
+        mutationsPerformed = @()
+    }
+    if ($Global:TriggerMecm) { $summary.mutationsPerformed = @('mecm_machine_policy_retrieval_requested') }
+
+    try {
+        Set-Content -Path $Global:ReportPath -Value $html -Encoding ASCII -ErrorAction Stop
+        Write-Log "Report: $Global:ReportPath" "SUCCESS"
+    } catch {
+        Write-Log "Report failed: $($_.Exception.Message)" "WARNING"
+    }
+    try {
+        $summary | ConvertTo-Json -Depth 6 | Set-Content -Path $Global:JsonPath -Encoding ASCII -ErrorAction Stop
+        Write-Log "JSON: $Global:JsonPath" "SUCCESS"
+    } catch {
+        Write-Log "JSON failed: $($_.Exception.Message)" "WARNING"
+    }
+}
+
+# ============================================================
+# MAIN
+# ============================================================
+try {
+    Write-Host "`nFST Team - Windows 11 25H2 Readiness Triage v$($Global:ScriptVersion)" -ForegroundColor Cyan
+    Write-Host "========================================" -ForegroundColor Cyan
+
+    if ($Global:CLM) {
+        Write-Host "[!] CLM detected - compatible mode active" -ForegroundColor Yellow
+    }
+    Write-Log "Host: $env:COMPUTERNAME  CLM: $($Global:CLM)  MinFreeGB: $($Global:MinFreeGB)  SkipSFC: $($Global:SkipSfc)  TriggerMECM: $($Global:TriggerMecm)" "INFO"
+
+    Test-Privileges
+    Test-OsVersion
+    Test-DiskSpace
+    Test-TpmStatus
+    Test-SecureBootStatus
+    Test-PendingReboot
+    Test-MecmClient
+    Test-ImageHealth
+    Test-SystemFiles
+    Invoke-MecmPolicyRefresh
+
+    $verdict = Get-Verdict
+
+    Write-Host "`n=== SUMMARY ===" -ForegroundColor Cyan
+    foreach ($c in $Global:Checks) {
+        $color = switch ($c.Status) {
+            "PASS"  { "Green" }
+            "WARN"  { "Yellow" }
+            "FAIL"  { "Red" }
+            default { "Gray" }
+        }
+        Write-Host ("  {0,-16}: {1}" -f $c.Name, $c.Status) -ForegroundColor $color
+    }
+    $vcolor = switch ($verdict) {
+        "ALREADY_25H2"    { "Green" }
+        "READY"           { "Green" }
+        "ACTION_REQUIRED" { "Yellow" }
+        default           { "Red" }
+    }
+    Write-Host ("`n  VERDICT: {0}" -f $verdict) -ForegroundColor $vcolor
+    if ($verdict -eq 'ALREADY_25H2') {
+        Write-Host "  Device already on 25H2 - remove from M24 list." -ForegroundColor Green
+    }
+
+    Write-Reports -Verdict $verdict
+
+    Write-Output ('FST_TRIAGE_VERDICT={0}' -f $verdict)
+    Write-Output ('FST_TRIAGE_REPORT={0}' -f $Global:ReportPath)
+    Write-Output ('FST_TRIAGE_JSON={0}' -f $Global:JsonPath)
+    Write-Output ('FST_TRIAGE_LOG={0}' -f $Global:LogPath)
+
+} catch {
+    Write-Log "CRITICAL ERROR: $_" "ERROR"
+    Write-Host "ERROR: $_" -ForegroundColor Red
+    throw
+}

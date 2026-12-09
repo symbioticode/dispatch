@@ -1,0 +1,173 @@
+# DISPATCH -- fst-verify.txt
+# Purpose: deterministic, READ-ONLY confirmation of post-reimaging preparation
+#          state (winget, Windows Update evidence, drivers, vendor tools).
+#          This script never mutates anything and never re-runs fstupdate.txt
+#          logic. It answers one question only: what does this machine's
+#          CURRENT state actually show, independent of what fstupdate.txt
+#          claimed in its own log.
+#
+# Design principle (explicit decoupling):
+#   fstupdate.txt installs/repairs. fst-verify.txt confirms. They are two
+#   separate scripts on purpose -- a script's own self-reported success is not
+#   proof; independent state confirmation is. This mirrors the existing
+#   deploy.txt / verify-cisco-remote.txt split already used in Dispatch.
+#
+# Extensibility:
+#   New vendor tools (HP Image Assistant, Dell Command Update, etc.) are
+#   added to prep-catalog.json, NOT to this script. This script's logic does
+#   not change when the list of checked components grows.
+#
+# Execution (CB-safe): Get-Content .\fst-verify.txt -Raw | Invoke-Expression
+# Compatibility: Windows PowerShell 5.1, ASCII source, no network downloads,
+#                no mutation of any kind.
+
+$ErrorActionPreference = 'Stop'
+
+$root = if ($env:DISPATCH_ROOT) { $env:DISPATCH_ROOT } else { (Get-Location).Path }
+$prepCatalogPath = if ($env:DISPATCH_PREP_CATALOG) { $env:DISPATCH_PREP_CATALOG } else { Join-Path $root 'prep-catalog.json' }
+$cimTimeoutSeconds = 5
+$wingetTimeoutSeconds = 15
+
+function Test-WingetFunctionalBounded {
+    param([int]$TimeoutSeconds)
+    try {
+        $job = Start-Job -ScriptBlock { & winget source list 2>$null; $LASTEXITCODE }
+        $completed = Wait-Job -Job $job -Timeout $TimeoutSeconds
+        if (-not $completed) {
+            Stop-Job -Job $job -ErrorAction SilentlyContinue
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            return [ordered]@{ functional = $false; timedOut = $true; exitCode = $null }
+        }
+        $exitCode = Receive-Job -Job $job -ErrorAction SilentlyContinue
+        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        return [ordered]@{ functional = ($exitCode -eq 0); timedOut = $false; exitCode = $exitCode }
+    } catch {
+        return [ordered]@{ functional = $false; timedOut = $false; exitCode = $null }
+    }
+}
+
+function Get-RegistryPresenceCheck {
+    param([string]$DisplayNamePattern)
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    $matches = @(Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue | Where-Object {
+        $_.DisplayName -and $_.DisplayName -match $DisplayNamePattern
+    } | Sort-Object DisplayVersion -Descending)
+    if ($matches.Count -gt 0) {
+        return [ordered]@{
+            present = $true
+            displayName = $matches[0].DisplayName
+            displayVersion = $matches[0].DisplayVersion
+        }
+    }
+    return [ordered]@{ present = $false; displayName = $null; displayVersion = $null }
+}
+
+function Get-BoundedCimInstance {
+    param([string]$ClassName, [int]$TimeoutSeconds)
+    try {
+        return Get-CimInstance -ClassName $ClassName -OperationTimeoutSec $TimeoutSeconds -ErrorAction Stop
+    } catch {
+        return $null
+    }
+}
+
+function Get-LastFstUpdateLogSummary {
+    # Reads the most recent fstupdate.txt log/report as a SELF-REPORTED
+    # reference only. This is never treated as proof; the independent checks
+    # below are authoritative. Absence of a log is a valid, reportable state
+    # (fstupdate.txt may not have run yet, or TEMP may have been cleared).
+    $logFiles = @(Get-ChildItem -Path 'C:\Windows\TEMP' -Filter 'FST_Update_*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if (-not $logFiles.Count) {
+        return [ordered]@{ found = $false; path = $null; lastWriteTime = $null; selfReportedLines = @() }
+    }
+    $latest = $logFiles[0]
+    $summaryLines = @(Get-Content -LiteralPath $latest.FullName -ErrorAction SilentlyContinue | Where-Object {
+        $_ -match '\[(SUCCESS|ERROR|WARNING)\]'
+    } | Select-Object -Last 20)
+    return [ordered]@{
+        found = $true
+        path = $latest.FullName
+        lastWriteTime = $latest.LastWriteTime.ToUniversalTime().ToString('o')
+        selfReportedLines = $summaryLines
+    }
+}
+
+# -- Independent, authoritative checks (never mutate) -------------------------
+
+$wingetResult = Test-WingetFunctionalBounded -TimeoutSeconds $wingetTimeoutSeconds
+$wingetVersion = if ($wingetResult.functional) {
+    try { (& winget --version) } catch { $null }
+} else { $null }
+
+$recentHotfixes = @(Get-HotFix -ErrorAction SilentlyContinue | Sort-Object InstalledOn -Descending | Select-Object -First 5 | ForEach-Object {
+    [ordered]@{ hotFixId = $_.HotFixID; installedOn = if ($_.InstalledOn) { $_.InstalledOn.ToString('yyyy-MM-dd') } else { $null } }
+})
+
+$dismDriverCount = $null
+try {
+    $dismDrivers = & dism.exe /Online /Get-Drivers /Format:Table 2>$null
+    $dismDriverCount = @($dismDrivers | Where-Object { $_ -match '^oem\d+\.inf' }).Count
+} catch {
+    $dismDriverCount = $null
+}
+
+$computerSystemInfo = Get-BoundedCimInstance -ClassName 'Win32_ComputerSystem' -TimeoutSeconds $cimTimeoutSeconds
+$biosInfo = Get-BoundedCimInstance -ClassName 'Win32_BIOS' -TimeoutSeconds $cimTimeoutSeconds
+
+# -- Declarative preparation checks (prep-catalog.json) ------------------------
+
+$vendorTools = @()
+if (Test-Path -LiteralPath $prepCatalogPath -PathType Leaf) {
+    $prepCatalog = Get-Content -LiteralPath $prepCatalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($check in $prepCatalog.preparationChecks) {
+        if ($check.detection.type -eq 'winget-functional') { continue } # already covered above
+        if ($check.detection.type -eq 'registry') {
+            $checkResult = Get-RegistryPresenceCheck -DisplayNamePattern $check.detection.displayNamePattern
+            $vendorTools += [ordered]@{
+                id = $check.id
+                name = $check.name
+                present = $checkResult.present
+                displayName = $checkResult.displayName
+                displayVersion = $checkResult.displayVersion
+                todo = if ($check.todo) { $check.todo } else { $null }
+            }
+        }
+    }
+} else {
+    $vendorTools += [ordered]@{ id = 'prep-catalog-missing'; name = $null; present = $false; displayName = $null; displayVersion = $null; todo = "prep-catalog.json not found at $prepCatalogPath" }
+}
+
+$lastFstUpdateLog = Get-LastFstUpdateLogSummary
+
+$result = [ordered]@{
+    schemaVersion = 1
+    scriptVersion = '0.1.0'
+    purpose = 'read_only_preparation_state_confirmation'
+    timestamp = (Get-Date).ToUniversalTime().ToString('o')
+    host = $env:COMPUTERNAME
+    identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    domain = if ($computerSystemInfo) { $computerSystemInfo.Domain } else { $null }
+    partOfDomain = if ($computerSystemInfo) { [bool]$computerSystemInfo.PartOfDomain } else { $null }
+    bios = if ($biosInfo) { [ordered]@{ manufacturer = $biosInfo.Manufacturer; version = ($biosInfo.SMBIOSBIOSVersion) } } else { $null }
+    winget = [ordered]@{
+        functional = $wingetResult.functional
+        timedOut = $wingetResult.timedOut
+        version = $wingetVersion
+    }
+    windowsUpdateEvidence = [ordered]@{
+        note = 'Recent installed hotfixes only -- not a pending-update count. Independent evidence, not a WU compliance check.'
+        recentHotfixes = $recentHotfixes
+    }
+    drivers = [ordered]@{
+        note = 'DISM online driver package count (oem*.inf). A change over time, not an absolute pass/fail signal by itself.'
+        installedThirdPartyDriverCount = $dismDriverCount
+    }
+    vendorTools = $vendorTools
+    lastFstUpdateLog = $lastFstUpdateLog
+    mutationsPerformed = @()
+}
+
+$result | ConvertTo-Json -Depth 8
